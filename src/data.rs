@@ -47,7 +47,7 @@ pub struct Statics {
     pub net_node_sets: IndexMap<String, HashSet<String>>,
     pub identity_members: HashMap<String, Vec<String>>,
     pub terminal_nets: IndexMap<String, PairNetwork>,
-    pub effective_cache: std::sync::Mutex<HashMap<(String, String), Option<String>>>,
+    pub id: u64,
 }
 
 pub struct Store {
@@ -623,7 +623,11 @@ fn build_statics(fixed: &Option<FixedData>, graph: Option<&Graph>) -> Statics {
         net_node_sets,
         identity_members,
         terminal_nets,
-        effective_cache: std::sync::Mutex::new(HashMap::new()),
+        id: {
+            static NEXT_STATICS_ID: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(1);
+            NEXT_STATICS_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        },
     }
 }
 
@@ -635,9 +639,50 @@ impl Statics {
         }
     }
     pub fn effective_node(&self, x: &str, net: &str) -> Option<String> {
-        let key = (x.to_string(), net.to_string());
-        if let Some(hit) = self.effective_cache.lock().unwrap().get(&key) {
-            return hit.clone();
+        // スレッドローカルのオープンアドレス表でキャッシュ（ヒット時は確保なし）。
+        // Statics ごとに id で区別し、別データでは表を作り直す。
+        use std::cell::RefCell;
+        use std::hash::Hasher;
+        type Slot = Option<(String, String, Option<String>)>;
+        thread_local! {
+            static CACHE: RefCell<(u64, Vec<Slot>, usize)> =
+                const { RefCell::new((0, Vec::new(), 0)) };
+        }
+        let hash_of = |x: &str, net: &str| -> u64 {
+            let mut h = crate::types::FxHasher::default();
+            h.write(x.as_bytes());
+            h.write_u8(0);
+            h.write(net.as_bytes());
+            h.finish()
+        };
+        let hash = hash_of(x, net);
+        let hit = CACHE.with(|c| {
+            let (id, table, count) = &mut *c.borrow_mut();
+            if *id != self.id {
+                *id = self.id;
+                table.clear();
+                table.resize_with(1 << 15, || None);
+                *count = 0;
+            }
+            if table.is_empty() {
+                table.resize_with(1 << 15, || None);
+            }
+            let mask = table.len() - 1;
+            let mut i = (hash as usize) & mask;
+            loop {
+                match &table[i] {
+                    None => return None,
+                    Some((kx, kn, v)) => {
+                        if kx == x && kn == net {
+                            return Some(v.clone());
+                        }
+                    }
+                }
+                i = (i + 1) & mask;
+            }
+        });
+        if let Some(v) = hit {
+            return v;
         }
         let result = (|| {
             let set = self.net_node_sets.get(net)?;
@@ -654,10 +699,42 @@ impl Statics {
             }
             found
         })();
-        self.effective_cache
-            .lock()
-            .unwrap()
-            .insert(key, result.clone());
+        CACHE.with(|c| {
+            let (id, table, count) = &mut *c.borrow_mut();
+            if *id != self.id {
+                *id = self.id;
+                table.clear();
+                table.resize_with(1 << 15, || None);
+                *count = 0;
+            }
+            if *count * 10 > table.len() * 7 {
+                // 拡張して再配置
+                let old = std::mem::replace(table, Vec::new());
+                table.resize_with(old.len() * 2, || None);
+                let mask = table.len() - 1;
+                for slot in old.into_iter().flatten() {
+                    let mut i = (hash_of(&slot.0, &slot.1) as usize) & mask;
+                    while table[i].is_some() {
+                        i = (i + 1) & mask;
+                    }
+                    table[i] = Some(slot);
+                }
+            }
+            let mask = table.len() - 1;
+            let mut i = (hash as usize) & mask;
+            loop {
+                match &table[i] {
+                    None => {
+                        table[i] = Some((x.to_string(), net.to_string(), result.clone()));
+                        *count += 1;
+                        break;
+                    }
+                    Some((kx, kn, _)) if kx == x && kn == net => break,
+                    _ => {}
+                }
+                i = (i + 1) & mask;
+            }
+        });
         result
     }
 }

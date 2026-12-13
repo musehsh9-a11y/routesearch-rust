@@ -70,6 +70,13 @@ cargo build --release
      pair_nets_of は宛先が属する非ポータルネットで変わるため構成を
      キーに含める
   4. Dijkstra スクラッチ（dist/prev/stamp/heap）のスレッドローカル再利用
+  5. Yen/Dijkstra の枝刈り: 宛先までの正確な距離 h（逆向き Dijkstra、
+     キャッシュ）と h に沿う貪欲歩行の実行可能経路コスト ub を使い、
+     nd + h(v) > ub + 1e-6 の緩和だけ捨てる。最適経路の prev 鎖に乗る
+     緩和は捨てられないため dist/prev/経路は不変
+  6. 隣接 CSR 化、参照専用マップの Fx ハッシャ化（反復順に依存しない
+     箇所のみ）、kv_explore 緩和のインライン化、effective_node の
+     スレッドローカル表キャッシュ
 - 既知の注意点:
   - extraStrings のソートは JS の UTF-16 順と Rust のバイト順が
     BMP 内では一致する前提（実データで meta.bin バイト一致を確認済み）

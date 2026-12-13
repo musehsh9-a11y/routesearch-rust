@@ -14,3 +14,11 @@
 - README.md作成。依存はserde_json+indexmapのみ。src合計7,000行。
 - TS対照3,000件 全一致(breakdown含む)。rerun1 6,605件も最終版で再検証し全一致。
 - 検証ベクタを test_vectors_xcheck_3000.jsonl として同梱。
+- 高速化第2弾 (2026-12-13、ユーザー指示で再開): 計測ベースライン TOMEI-01 宛先500件 46.0s / RSS 349MB。内訳 candidate_paths 26.6s (Dijkstra 94万回・25.1s)、kv_chain 13.7s。
+  - Yen/Dijkstra に答え不変の枝刈り: 宛先までの正確な距離 h (逆向き Dijkstra、キャッシュ) と、h に沿う貪欲歩行で得た実行可能経路コスト ub を使い、nd + h(v) > ub + 1e-6 の緩和だけ捨てる。最適経路の prev 鎖に乗る緩和は捨てられないため dist/prev/経路は不変。
+  - Dijkstra: dist/prev 全消去を stamp 化、禁止辺 stamp をエントリ単位化、隣接を CSR 化、ヒープ単一 Vec 化。
+  - 参照専用マップ (edge_first/idx_of/candidate・shortest キャッシュ/LEG_CACHE/KV 木) を Fx ハッシャ化 (反復順に依存しない箇所のみ)。
+  - kv_explore: 緩和インライン化 (改善しない候補のキー確保回避)、heap top の clone 回避、effective_node をスレッドローカル表キャッシュ化 (Mutex+確保回避)。
+  - 結果: 宛先500件 46.0s→34.1s、全 dest 192.5s (従来見込み約256s)、RSS 全 dest 単スレッド 931MB。Mac M1 10並列見込み約6〜7時間 (従来8〜11時間)。
+  - 一致検証: rerun1 6,605件 + TS対照3,000件 全一致 (高速化途中で1回、最終版でも再実行)。
+  - 注意: クロードのコードレビュー (14:35) の対象はこの高速化後の最終版。枝刈りの等価性論証がレビュー要点に追加される。

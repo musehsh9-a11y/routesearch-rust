@@ -2597,7 +2597,7 @@ pub mod stats {
         COUNTS.with(|c| c.borrow_mut()[stage] += 1);
     }
     pub fn report() -> String {
-        let names = ["leg_direct","compose","kv_chain","compose_multi","kv_pops","kv_relax","candidate_paths","composed_route_fare","dijkstra","k_shortest","kv_explore","leg_cache_miss"];
+        let names = ["leg_direct","compose","kv_chain","compose_multi","kv_pops","kv_relax","candidate_paths","composed_route_fare","dijkstra","greedy_ub","dist_to","k_shortest"];
         let mut out = String::new();
         STAGES.with(|s| {
             COUNTS.with(|c| {

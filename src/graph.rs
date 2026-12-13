@@ -463,7 +463,23 @@ impl Graph {
 
     /// h に沿う貪欲歩行で実行可能経路を作り、そのコストを上限 ub として返す。
     /// 到達できなければ INFINITY（枝刈りなし）。
-    fn greedy_ub(
+
+    fn greedy_ub_wrap(
+        &self,
+        src: usize,
+        dst: usize,
+        banned_nodes: &[usize],
+        banned_edges: &[usize],
+        weights: Option<&[f64]>,
+        h: &[f64],
+    ) -> f64 {
+        let _t = std::time::Instant::now();
+        let r = self.greedy_ub_timed(src, dst, banned_nodes, banned_edges, weights, h);
+        crate::fare::stats::add(9, _t.elapsed().as_nanos());
+        r
+    }
+
+    fn greedy_ub_timed(
         &self,
         src: usize,
         dst: usize,
@@ -808,7 +824,7 @@ impl Graph {
             _ => return Vec::new(),
         };
         let n = self.node_ids.len();
-        let first_prune = h.map(|h| (h, self.greedy_ub(ai, bi, &[], &[], weights, h)));
+        let first_prune = h.map(|h| (h, self.greedy_ub_wrap(ai, bi, &[], &[], weights, h)));
         let (first_dist, first_path) =
             self.dijkstra_path_idx(ai, bi, &[], &[], weights, first_prune);
         let first_path = match first_path {
@@ -847,7 +863,7 @@ impl Graph {
                 let spur_prune = h.map(|h| {
                     (
                         h,
-                        self.greedy_ub(spur_node, bi, banned_nodes, &banned_edges, weights, h),
+                        self.greedy_ub_wrap(spur_node, bi, banned_nodes, &banned_edges, weights, h),
                     )
                 });
                 let (_, spur) = self.dijkstra_path_idx(
