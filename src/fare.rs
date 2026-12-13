@@ -608,8 +608,8 @@ fn leg_fare(
 ) -> Option<LegResult> {
     use std::cell::RefCell;
     thread_local! {
-        static LEG_CACHE: RefCell<HashMap<(String, String, u8, bool, bool), Option<LegResult>>> =
-            RefCell::new(HashMap::new());
+        static LEG_CACHE: RefCell<HashMap<(String, String, u8, bool, bool), Option<LegResult>, crate::types::FxBuildHasher>> =
+            RefCell::new(HashMap::default());
     }
     let key = (
         a.to_string(),
@@ -1850,10 +1850,10 @@ fn kv_chain_run(
 }
 
 struct KvTree {
-    prev: HashMap<String, (String, ChainKind)>,
-    node_of: HashMap<String, String>,
+    prev: HashMap<String, (String, ChainKind), FxBuildHasher>,
+    node_of: HashMap<String, String, FxBuildHasher>,
     start_key: String,
-    first_pop: HashMap<String, String>,
+    first_pop: HashMap<String, String, FxBuildHasher>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1872,8 +1872,8 @@ fn kv_tree_cached(
 ) -> std::rc::Rc<KvTree> {
     use std::cell::RefCell;
     thread_local! {
-        static KV_CACHE: RefCell<HashMap<(String, u8, u8, bool, String), std::rc::Rc<KvTree>>> =
-            RefCell::new(HashMap::new());
+        static KV_CACHE: RefCell<HashMap<(String, u8, u8, bool, String), std::rc::Rc<KvTree>, FxBuildHasher>> =
+            RefCell::new(HashMap::default());
     }
     let key = (
         from.to_string(),
@@ -1989,10 +1989,10 @@ fn kv_explore(
         }
     };
     let start_key = key_of(from, &start_state);
-    let mut dist: HashMap<String, f64> = HashMap::new();
-    let mut prev: HashMap<String, (String, ChainKind)> = HashMap::new();
-    let mut node_of: HashMap<String, String> = HashMap::new();
-    let mut chain_of: HashMap<String, String> = HashMap::new();
+    let mut dist: HashMap<String, f64, FxBuildHasher> = HashMap::default();
+    let mut prev: HashMap<String, (String, ChainKind), FxBuildHasher> = HashMap::default();
+    let mut node_of: HashMap<String, String, FxBuildHasher> = HashMap::default();
+    let mut chain_of: HashMap<String, String, FxBuildHasher> = HashMap::default();
     node_of.insert(start_key.clone(), from.to_string());
     chain_of.insert(start_key.clone(), start_state);
     dist.insert(start_key.clone(), 0.0);
@@ -2012,14 +2012,12 @@ fn kv_explore(
     heap_push(&mut heap, 0.0, start_key.clone());
     let mut pops: i64 = 0;
     let mut relaxations: i64 = 0;
-    let mut first_pop: HashMap<String, String> = HashMap::new();
+    let mut first_pop: HashMap<String, String, FxBuildHasher> = HashMap::default();
 
     while !heap.is_empty() {
-        // heapPop（TS と同一アルゴリズム）
-        let top = heap[0].clone();
-        let last = heap.pop().unwrap();
+        // heapPop（TS と同一アルゴリズム。swap_remove(0) は末尾を根へ移す点で同一）
+        let top = heap.swap_remove(0);
         if !heap.is_empty() {
-            heap[0] = last;
             let mut i = 0usize;
             loop {
                 let l = 2 * i + 1;
@@ -2057,34 +2055,55 @@ fn kv_explore(
             None
         };
 
-        // relax 候補を集めてから適用（借用回避。適用順は TS と同一）
-        let mut relax_list: Vec<(String, f64, ChainKind, String)> = Vec::new();
+        // 緩和は適用順（ポータル→定額→グラフ→KV）を保ったままインライン適用する。
+        // 改善しない候補ではキー文字列を確保しない（答え不変）。
+        let mut apply_relax = |v: &str, w: f64, kind: ChainKind, chain: String,
+                               dist: &mut HashMap<String, f64, FxBuildHasher>,
+                               prev: &mut HashMap<String, (String, ChainKind), FxBuildHasher>,
+                               node_of: &mut HashMap<String, String, FxBuildHasher>,
+                               chain_of: &mut HashMap<String, String, FxBuildHasher>,
+                               heap: &mut Vec<(f64, String)>,
+                               relaxations: &mut i64| {
+            if let Some(prev_node) = &u_prev_node {
+                if v == prev_node.as_str() {
+                    return;
+                }
+            }
+            *relaxations += 1;
+            let nd = d + w;
+            if b_prime_aware {
+                let vk = key_of(v, &chain);
+                if nd < *dist.get(&vk).unwrap_or(&f64::INFINITY) - 1e-9 {
+                    dist.insert(vk.clone(), nd);
+                    prev.insert(vk.clone(), (k.clone(), kind));
+                    node_of.insert(vk.clone(), v.to_string());
+                    chain_of.insert(vk.clone(), chain);
+                    heap_push(heap, nd, vk);
+                }
+            } else if nd < *dist.get(v).unwrap_or(&f64::INFINITY) - 1e-9 {
+                let vk = v.to_string();
+                dist.insert(vk.clone(), nd);
+                prev.insert(vk.clone(), (k.clone(), kind));
+                node_of.insert(vk.clone(), v.to_string());
+                chain_of.insert(vk.clone(), chain);
+                heap_push(heap, nd, vk);
+            }
+        };
         // ポータル
         if let Some(peers) = portal_adj.get(&u) {
             for v in peers {
                 let chain = if b_prime_aware {
-                    hop_state(
-                        &u_chain,
-                        &u,
-                        v,
-                        &parse_state,
-                        &format_state,
-                        &effective_node,
-                    )
+                    hop_state(&u_chain, &u, v, &parse_state, &format_state, &effective_node)
                 } else {
                     String::new()
                 };
-                relax_list.push((v.clone(), 0.0, ChainKind::Portal, chain));
+                apply_relax(v, 0.0, ChainKind::Portal, chain, &mut dist, &mut prev, &mut node_of, &mut chain_of, &mut heap, &mut relaxations);
             }
         }
         // 定額ネットワーク内
         if let Some(fixed) = fixed {
             if let Some(net_u) = fixed.node_network.get(&u) {
-                if let Some(fare) = fixed
-                    .networks
-                    .get(net_u)
-                    .and_then(|n| n.fares[vc.idx()])
-                {
+                if let Some(fare) = fixed.networks.get(net_u).and_then(|n| n.fares[vc.idx()]) {
                     if let Some(members) = flat_members.get(net_u) {
                         for v in members {
                             if v != &u {
@@ -2093,7 +2112,7 @@ fn kv_explore(
                                 } else {
                                     String::new()
                                 };
-                                relax_list.push((v.clone(), fare, ChainKind::Flat, chain));
+                                apply_relax(v, fare, ChainKind::Flat, chain, &mut dist, &mut prev, &mut node_of, &mut chain_of, &mut heap, &mut relaxations);
                             }
                         }
                     }
@@ -2105,23 +2124,12 @@ fn kv_explore(
             if let Some(entries) = g.adj.get(&u) {
                 for e in entries {
                     let chain = if b_prime_aware {
-                        hop_state(
-                            &u_chain,
-                            &u,
-                            &e.to,
-                            &parse_state,
-                            &format_state,
-                            &effective_node,
-                            )
+                        hop_state(&u_chain, &u, &e.to, &parse_state, &format_state, &effective_node)
                     } else {
                         String::new()
                     };
-                    relax_list.push((
-                        e.to.clone(),
-                        proxy_edge_weight(&e, vc),
-                        ChainKind::Graph,
-                        chain,
-                    ));
+                    let w = proxy_edge_weight(e, vc);
+                    apply_relax(&e.to, w, ChainKind::Graph, chain, &mut dist, &mut prev, &mut node_of, &mut chain_of, &mut heap, &mut relaxations);
                 }
             }
         }
@@ -2141,11 +2149,11 @@ fn kv_explore(
                     None => continue,
                 };
                 if !b_prime_aware {
-                    let chain = match pair_net_of_kv(&u, &v) {
+                    let chain = match pair_net_of_kv(&u, v) {
                         Some(pnet) => format!("{pnet}\u{1}{u}"),
                         None => String::new(),
                     };
-                    relax_list.push((v.clone(), c, ChainKind::Kv, chain));
+                    apply_relax(v, c, ChainKind::Kv, chain, &mut dist, &mut prev, &mut node_of, &mut chain_of, &mut heap, &mut relaxations);
                     continue;
                 }
                 let next_state = kv_state_next(
@@ -2153,7 +2161,7 @@ fn kv_explore(
                     vc,
                     &u_chain,
                     &u,
-                    &v,
+                    v,
                     region_of,
                     net_node_sets,
                     &parse_state,
@@ -2162,28 +2170,11 @@ fn kv_explore(
                     pair_net_of_kv,
                 );
                 if let Some(next_state) = next_state {
-                    relax_list.push((v.clone(), c, ChainKind::Kv, next_state));
+                    apply_relax(v, c, ChainKind::Kv, next_state, &mut dist, &mut prev, &mut node_of, &mut chain_of, &mut heap, &mut relaxations);
                 }
             }
         }
 
-        for (v, w, kind, chain) in relax_list {
-            if let Some(prev_node) = &u_prev_node {
-                if &v == prev_node {
-                    continue;
-                }
-            }
-            relaxations += 1;
-            let nd = d + w;
-            let vk = key_of(&v, &chain);
-            if nd < *dist.get(&vk).unwrap_or(&f64::INFINITY) - 1e-9 {
-                dist.insert(vk.clone(), nd);
-                prev.insert(vk.clone(), (k.clone(), kind));
-                node_of.insert(vk.clone(), v);
-                chain_of.insert(vk.clone(), chain);
-                heap_push(&mut heap, nd, vk);
-            }
-        }
         if relaxations > MAX_RELAX {
             break;
         }
@@ -2595,8 +2586,8 @@ fn comp_to_body(store: &Store, graph: Option<&Graph>, comp: CompResult, vc: Vehi
 pub mod stats {
     use std::cell::RefCell;
     thread_local! {
-        pub static STAGES: RefCell<[u128; 8]> = const { RefCell::new([0; 8]) };
-        pub static COUNTS: RefCell<[u64; 8]> = const { RefCell::new([0; 8]) };
+        pub static STAGES: RefCell<[u128; 12]> = const { RefCell::new([0; 12]) };
+        pub static COUNTS: RefCell<[u64; 12]> = const { RefCell::new([0; 12]) };
     }
     pub fn add_count(stage: usize, n: u64) {
         COUNTS.with(|c| c.borrow_mut()[stage] += n);
@@ -2606,11 +2597,11 @@ pub mod stats {
         COUNTS.with(|c| c.borrow_mut()[stage] += 1);
     }
     pub fn report() -> String {
-        let names = ["leg_direct","compose","kv_chain","compose_multi","kv_pops","kv_relax","candidate_paths","composed_route_fare"];
+        let names = ["leg_direct","compose","kv_chain","compose_multi","kv_pops","kv_relax","candidate_paths","composed_route_fare","dijkstra","k_shortest","kv_explore","leg_cache_miss"];
         let mut out = String::new();
         STAGES.with(|s| {
             COUNTS.with(|c| {
-                for i in 0..8 {
+                for i in 0..12 {
                     out.push_str(&format!("{}: {:.2}s x{}  ", names[i], s.borrow()[i] as f64/1e9, c.borrow()[i]));
                 }
             })

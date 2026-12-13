@@ -1,6 +1,6 @@
 // graph.ts の移植（探索部のみ。DataStore/KV 読み込みは data.rs 側で
 // 全データ常駐に置き換える。探索の同点規則・緩和条件・キャッシュ上限は同一）
-use crate::types::{GraphData, GraphNodeMeta, GraphPart, Step};
+use crate::types::{FxBuildHasher, GraphData, GraphNodeMeta, GraphPart, Step};
 use indexmap::{IndexMap, IndexSet};
 use std::sync::Mutex;
 use std::collections::{HashMap, HashSet};
@@ -31,15 +31,19 @@ pub struct Graph {
     same_road_pairs: HashSet<String>,
     cluster_of: HashMap<String, String>,
     node_ids: Vec<String>,
-    idx_of: HashMap<String, usize>,
-    adj_to: Vec<Vec<usize>>,
-    adj_km: Vec<Vec<f64>>,
+    idx_of: HashMap<String, usize, FxBuildHasher>,
+    adj_flat_to: Vec<u32>,
+    adj_flat_km: Vec<f64>,
+    rev_offsets: Vec<usize>,
+    rev_to: Vec<u32>,
+    rev_gi: Vec<u32>,
+    graph_id: u64,
     adj_entry: Vec<Vec<AdjEntry>>,
     entry_offsets: Vec<usize>,
     entry_count: usize,
-    edge_first: HashMap<usize, (usize, AdjEntry)>,
-    candidate_cache: Mutex<IndexMap<String, Vec<(f64, Vec<String>)>>>,
-    shortest_cache: Mutex<IndexMap<String, Option<(f64, Vec<String>)>>>,
+    edge_first: HashMap<usize, (usize, AdjEntry), FxBuildHasher>,
+    candidate_cache: Mutex<IndexMap<String, Vec<(f64, Vec<String>)>, FxBuildHasher>>,
+    shortest_cache: Mutex<IndexMap<String, Option<(f64, Vec<String>)>, FxBuildHasher>>,
 }
 
 impl Graph {
@@ -153,18 +157,18 @@ impl Graph {
         }
         id_set.sort();
         let node_ids = id_set;
-        let idx_of: HashMap<String, usize> = node_ids
+        let idx_of: HashMap<String, usize, FxBuildHasher> = node_ids
             .iter()
             .enumerate()
             .map(|(i, id)| (id.clone(), i))
             .collect();
         let n = node_ids.len();
-        let mut adj_to: Vec<Vec<usize>> = Vec::with_capacity(n);
-        let mut adj_km: Vec<Vec<f64>> = Vec::with_capacity(n);
+        let mut adj_flat_to: Vec<u32> = Vec::new();
+        let mut adj_flat_km: Vec<f64> = Vec::new();
         let mut adj_entry: Vec<Vec<AdjEntry>> = Vec::with_capacity(n);
         let mut entry_offsets: Vec<usize> = Vec::with_capacity(n);
         let mut entry_count = 0usize;
-        let mut edge_first: HashMap<usize, (usize, AdjEntry)> = HashMap::new();
+        let mut edge_first: HashMap<usize, (usize, AdjEntry), FxBuildHasher> = HashMap::default();
         for u in 0..n {
             entry_offsets.push(entry_count);
             let entries: Vec<AdjEntry> = adj
@@ -175,22 +179,47 @@ impl Graph {
                 .filter(|e| idx_of.contains_key(&e.to))
                 .cloned()
                 .collect();
-            let mut tos = Vec::new();
-            let mut kms = Vec::new();
             for e in &entries {
                 let v = idx_of[&e.to];
-                tos.push(v);
-                kms.push(e.km);
+                adj_flat_to.push(v as u32);
+                adj_flat_km.push(e.km);
                 let global_idx = entry_count;
                 entry_count += 1;
                 edge_first
                     .entry(u * n + v)
                     .or_insert_with(|| (global_idx, e.clone()));
             }
-            adj_to.push(tos);
-            adj_km.push(kms);
             adj_entry.push(entries);
         }
+
+        // 逆向き CSR（宛先までの距離 h の計算用）
+        let (rev_offsets, rev_to, rev_gi) = {
+            let mut counts = vec![0usize; n + 1];
+            for &to in &adj_flat_to {
+                counts[to as usize + 1] += 1;
+            }
+            for i in 0..n {
+                counts[i + 1] += counts[i];
+            }
+            let rev_offsets = counts.clone();
+            let mut rev_to = vec![0u32; entry_count];
+            let mut rev_gi = vec![0u32; entry_count];
+            let mut cursor = counts;
+            for u in 0..n {
+                let start = entry_offsets[u];
+                let end = if u + 1 < n { entry_offsets[u + 1] } else { entry_count };
+                for gi in start..end {
+                    let v = adj_flat_to[gi] as usize;
+                    let pos = cursor[v];
+                    cursor[v] += 1;
+                    rev_to[pos] = u as u32;
+                    rev_gi[pos] = gi as u32;
+                }
+            }
+            (rev_offsets, rev_to, rev_gi)
+        };
+        static NEXT_GRAPH_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let graph_id = NEXT_GRAPH_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
         Graph {
             adj,
@@ -202,14 +231,18 @@ impl Graph {
             cluster_of,
             node_ids,
             idx_of,
-            adj_to,
-            adj_km,
+            adj_flat_to,
+            adj_flat_km,
+            rev_offsets,
+            rev_to,
+            rev_gi,
+            graph_id,
             adj_entry,
             entry_offsets,
             entry_count,
             edge_first,
-            candidate_cache: Mutex::new(IndexMap::new()),
-            shortest_cache: Mutex::new(IndexMap::new()),
+            candidate_cache: Mutex::new(IndexMap::default()),
+            shortest_cache: Mutex::new(IndexMap::default()),
         }
     }
 
@@ -331,6 +364,177 @@ impl Graph {
         arr
     }
 
+
+    /// 宛先 dst までの正確な距離 h（禁止なし、逆向き Dijkstra 全探索）。
+    /// (graph_id, dst, 重みキー) でスレッドローカルにキャッシュする。
+    fn dist_to(
+        &self,
+        dst: usize,
+        weights: Option<&[f64]>,
+        weight_key: Option<&str>,
+    ) -> std::rc::Rc<Vec<f64>> {
+        use std::cell::RefCell;
+        thread_local! {
+            static H_CACHE: RefCell<HashMap<(u64, usize, String), std::rc::Rc<Vec<f64>>, FxBuildHasher>> =
+                RefCell::new(HashMap::default());
+        }
+        let cache_key = match (weights, weight_key) {
+            (None, _) => Some((self.graph_id, dst, "km".to_string())),
+            (Some(_), Some(wk)) => Some((self.graph_id, dst, wk.to_string())),
+            (Some(_), None) => None,
+        };
+        if let Some(key) = &cache_key {
+            if let Some(hit) = H_CACHE.with(|c| c.borrow().get(key).cloned()) {
+                return hit;
+            }
+        }
+        let n = self.node_ids.len();
+        let mut dist = vec![f64::INFINITY; n];
+        dist[dst] = 0.0;
+        let mut heap: Vec<(f64, u32)> = vec![(0.0, dst as u32)];
+        while !heap.is_empty() {
+            let (d0, u32v) = heap[0];
+            let u = u32v as usize;
+            let last = heap.pop().unwrap();
+            if !heap.is_empty() {
+                heap[0] = last;
+                let mut i = 0usize;
+                loop {
+                    let l = 2 * i + 1;
+                    let r = l + 1;
+                    let mut m = i;
+                    if l < heap.len()
+                        && (heap[l].0 < heap[m].0 || (heap[l].0 == heap[m].0 && heap[l].1 < heap[m].1))
+                    {
+                        m = l;
+                    }
+                    if r < heap.len()
+                        && (heap[r].0 < heap[m].0 || (heap[r].0 == heap[m].0 && heap[r].1 < heap[m].1))
+                    {
+                        m = r;
+                    }
+                    if m == i {
+                        break;
+                    }
+                    heap.swap(m, i);
+                    i = m;
+                }
+            }
+            if d0 > dist[u] {
+                continue;
+            }
+            for pos in self.rev_offsets[u]..self.rev_offsets[u + 1] {
+                let v = self.rev_to[pos] as usize;
+                let gi = self.rev_gi[pos] as usize;
+                let w = match weights {
+                    Some(w) => w[gi],
+                    None => self.adj_flat_km[gi],
+                };
+                let nd = d0 + w;
+                if nd < dist[v] {
+                    dist[v] = nd;
+                    heap.push((nd, v as u32));
+                    let mut j = heap.len() - 1;
+                    while j > 0 {
+                        let parent = (j - 1) >> 1;
+                        if !(heap[j].0 < heap[parent].0
+                            || (heap[j].0 == heap[parent].0 && heap[j].1 < heap[parent].1))
+                        {
+                            break;
+                        }
+                        heap.swap(j, parent);
+                        j = parent;
+                    }
+                }
+            }
+        }
+        let rc = std::rc::Rc::new(dist);
+        if let Some(key) = cache_key {
+            H_CACHE.with(|c| {
+                let mut cache = c.borrow_mut();
+                if cache.len() >= 4096 {
+                    cache.clear();
+                }
+                cache.insert(key, rc.clone());
+            });
+        }
+        rc
+    }
+
+    /// h に沿う貪欲歩行で実行可能経路を作り、そのコストを上限 ub として返す。
+    /// 到達できなければ INFINITY（枝刈りなし）。
+    fn greedy_ub(
+        &self,
+        src: usize,
+        dst: usize,
+        banned_nodes: &[usize],
+        banned_edges: &[usize],
+        weights: Option<&[f64]>,
+        h: &[f64],
+    ) -> f64 {
+        use std::cell::RefCell;
+        thread_local! {
+            static VIS: RefCell<(Vec<i32>, i32)> = const { RefCell::new((Vec::new(), 0)) };
+        }
+        let n = self.node_ids.len();
+        if h[src] == f64::INFINITY {
+            return f64::INFINITY;
+        }
+        VIS.with(|cell| {
+            let (vis, gen) = &mut *cell.borrow_mut();
+            if vis.len() < n {
+                vis.resize(n, 0);
+                *gen = 0;
+            }
+            *gen += 1;
+            if *gen == i32::MAX {
+                vis.iter_mut().for_each(|x| *x = 0);
+                *gen = 1;
+            }
+            let g = *gen;
+            for &bn in banned_nodes {
+                vis[bn] = g;
+            }
+            let mut x = src;
+            vis[x] = g;
+            let mut cost = 0.0f64;
+            while x != dst {
+                let start = self.entry_offsets[x];
+                let end = if x + 1 < n {
+                    self.entry_offsets[x + 1]
+                } else {
+                    self.entry_count
+                };
+                let mut best: Option<(f64, f64, usize)> = None;
+                for gi in start..end {
+                    let v = self.adj_flat_to[gi] as usize;
+                    if vis[v] == g {
+                        continue;
+                    }
+                    if banned_edges.contains(&(x * n + v)) {
+                        continue;
+                    }
+                    let w = match weights {
+                        Some(w) => w[gi],
+                        None => self.adj_flat_km[gi],
+                    };
+                    let score = w + h[v];
+                    if best.map(|(bs, _, _)| score < bs).unwrap_or(true) {
+                        best = Some((score, w, v));
+                    }
+                }
+                let (_, w, v) = match best {
+                    Some(b) if b.0 < f64::INFINITY => b,
+                    _ => return f64::INFINITY,
+                };
+                cost += w;
+                x = v;
+                vis[x] = g;
+            }
+            cost
+        })
+    }
+
     fn dijkstra_path_idx(
         &self,
         src: usize,
@@ -338,16 +542,32 @@ impl Graph {
         banned_nodes: &[usize],
         banned_edges: &[usize],
         weights: Option<&[f64]>,
+        prune: Option<(&[f64], f64)>,
+    ) -> (f64, Option<Vec<usize>>) {
+        let _t = std::time::Instant::now();
+        let r = self.dijkstra_path_idx_inner(src, dst, banned_nodes, banned_edges, weights, prune);
+        crate::fare::stats::add(8, _t.elapsed().as_nanos());
+        r
+    }
+
+    fn dijkstra_path_idx_inner(
+        &self,
+        src: usize,
+        dst: usize,
+        banned_nodes: &[usize],
+        banned_edges: &[usize],
+        weights: Option<&[f64]>,
+        prune: Option<(&[f64], f64)>,
     ) -> (f64, Option<Vec<usize>>) {
         // スクラッチはスレッドローカル再利用（TS の stamp 再利用と同等。
         // アルゴリズム・同点処理は不変で答えは同一）。
         struct Scratch {
             dist: Vec<f64>,
-            prev: Vec<i64>,
+            prev: Vec<i32>,
             stamp: Vec<i32>,
+            dist_stamp: Vec<i32>,
             edge_stamp: Vec<i32>,
-            hd: Vec<f64>,
-            hn: Vec<usize>,
+            heap: Vec<(f64, u32)>,
             gen: i32,
             edge_gen: i32,
         }
@@ -357,9 +577,9 @@ impl Graph {
                     dist: Vec::new(),
                     prev: Vec::new(),
                     stamp: Vec::new(),
+                    dist_stamp: Vec::new(),
                     edge_stamp: Vec::new(),
-                    hd: Vec::new(),
-                    hn: Vec::new(),
+                    heap: Vec::new(),
                     gen: 0,
                     edge_gen: 0,
                 })
@@ -372,15 +592,17 @@ impl Graph {
                 sc.dist.resize(n, f64::INFINITY);
                 sc.prev.resize(n, -1);
                 sc.stamp.resize(n, 0);
+                sc.dist_stamp.resize(n, 0);
                 sc.gen = 0;
             }
-            if sc.edge_stamp.len() < n * n {
-                sc.edge_stamp.resize(n * n, 0);
+            if sc.edge_stamp.len() < self.entry_count {
+                sc.edge_stamp.resize(self.entry_count, 0);
                 sc.edge_gen = 0;
             }
             sc.gen += 1;
             if sc.gen == i32::MAX {
                 sc.stamp.iter_mut().for_each(|x| *x = 0);
+                sc.dist_stamp.iter_mut().for_each(|x| *x = 0);
                 sc.gen = 1;
             }
             sc.edge_gen += 1;
@@ -393,53 +615,65 @@ impl Graph {
             for &bn in banned_nodes {
                 sc.stamp[bn] = gen;
             }
+            // 禁止辺はペアキー u*n+v。該当する全隣接エントリに印を付ける
+            // （緩和時の判定はエントリ単位で等価。n*n の stamp 配列を避ける）
             for &be in banned_edges {
-                sc.edge_stamp[be] = edge_gen;
+                let (u, v) = (be / n, be % n);
+                if u < n {
+                    let start = self.entry_offsets[u];
+                    let end = if u + 1 < n {
+                        self.entry_offsets[u + 1]
+                    } else {
+                        self.entry_count
+                    };
+                    for gi in start..end {
+                        if self.adj_flat_to[gi] as usize == v {
+                            sc.edge_stamp[gi] = edge_gen;
+                        }
+                    }
+                }
             }
-            for d in sc.dist.iter_mut() {
-                *d = f64::INFINITY;
-            }
-            for p in sc.prev.iter_mut() {
-                *p = -1;
-            }
+            // dist/prev は dist_stamp で有効判定し、毎回の全消去をしない
             sc.dist[src] = 0.0;
-            sc.hd.clear();
-            sc.hn.clear();
-            sc.hd.push(0.0);
-            sc.hn.push(src);
+            sc.prev[src] = -1;
+            sc.dist_stamp[src] = gen;
+            sc.heap.clear();
+            sc.heap.push((0.0, src as u32));
             let Scratch {
                 dist,
                 prev,
                 stamp,
+                dist_stamp,
                 edge_stamp,
-                hd,
-                hn,
+                heap,
                 ..
             } = &mut *sc;
-            while !hd.is_empty() {
-                let d0 = hd[0];
-                let u = hn[0];
-                let ld = hd.pop().unwrap();
-                let ln = hn.pop().unwrap();
-                if !hd.is_empty() {
-                    hd[0] = ld;
-                    hn[0] = ln;
+            // ヒープ同点規則は従来どおり (dist, node) 辞書順
+            #[inline]
+            fn less(a: (f64, u32), b: (f64, u32)) -> bool {
+                a.0 < b.0 || (a.0 == b.0 && a.1 < b.1)
+            }
+            while !heap.is_empty() {
+                let (d0, u32v) = heap[0];
+                let u = u32v as usize;
+                let last = heap.pop().unwrap();
+                if !heap.is_empty() {
+                    heap[0] = last;
                     let mut i = 0usize;
                     loop {
                         let l = 2 * i + 1;
                         let r = l + 1;
                         let mut m = i;
-                        if l < hd.len() && (hd[l] < hd[m] || (hd[l] == hd[m] && hn[l] < hn[m])) {
+                        if l < heap.len() && less(heap[l], heap[m]) {
                             m = l;
                         }
-                        if r < hd.len() && (hd[r] < hd[m] || (hd[r] == hd[m] && hn[r] < hn[m])) {
+                        if r < heap.len() && less(heap[r], heap[m]) {
                             m = r;
                         }
                         if m == i {
                             break;
                         }
-                        hd.swap(m, i);
-                        hn.swap(m, i);
+                        heap.swap(m, i);
                         i = m;
                     }
                 }
@@ -449,42 +683,56 @@ impl Graph {
                 if u == dst {
                     break;
                 }
-                let tos = &self.adj_to[u];
-                let kms = &self.adj_km[u];
-                for i in 0..tos.len() {
-                    let v = tos[i];
+                let start = self.entry_offsets[u];
+                let end = if u + 1 < n {
+                    self.entry_offsets[u + 1]
+                } else {
+                    self.entry_count
+                };
+                for gi in start..end {
+                    let v = self.adj_flat_to[gi] as usize;
                     if stamp[v] == gen {
                         continue;
                     }
-                    if edge_stamp[u * n + v] == edge_gen {
+                    if edge_stamp[gi] == edge_gen {
                         continue;
                     }
                     let w = match weights {
-                        Some(w) => w[self.entry_offsets[u] + i],
-                        None => kms[i],
+                        Some(w) => w[gi],
+                        None => self.adj_flat_km[gi],
                     };
                     let nd = d0 + w;
-                    if nd < dist[v] - 1e-9 {
+                    // 枝刈り: h は宛先までの正確な距離、ub は実行可能経路のコスト。
+                    // nd + h(v) > ub の緩和は最適経路の prev 鎖に乗り得ないため
+                    // 捨てても dist/prev/経路は不変（マージン 1e-6 は浮動小数点誤差用）
+                    if let Some((h, ub)) = prune {
+                        if nd + h[v] > ub + 1e-6 {
+                            continue;
+                        }
+                    }
+                    let cur = if dist_stamp[v] == gen {
+                        dist[v]
+                    } else {
+                        f64::INFINITY
+                    };
+                    if nd < cur - 1e-9 {
                         dist[v] = nd;
-                        prev[v] = u as i64;
-                        hd.push(nd);
-                        hn.push(v);
-                        let mut j = hd.len() - 1;
+                        dist_stamp[v] = gen;
+                        prev[v] = u as i32;
+                        heap.push((nd, v as u32));
+                        let mut j = heap.len() - 1;
                         while j > 0 {
                             let parent = (j - 1) >> 1;
-                            if !(hd[j] < hd[parent]
-                                || (hd[j] == hd[parent] && hn[j] < hn[parent]))
-                            {
+                            if !less(heap[j], heap[parent]) {
                                 break;
                             }
-                            hd.swap(j, parent);
-                            hn.swap(j, parent);
+                            heap.swap(j, parent);
                             j = parent;
                         }
                     }
                 }
             }
-            if dist[dst] == f64::INFINITY {
+            if dist_stamp[dst] != gen {
                 return (f64::INFINITY, None);
             }
             let mut path = vec![dst];
@@ -529,7 +777,7 @@ impl Graph {
                 }
             }
         }
-        let (dist, path) = self.dijkstra_path_idx(si, di, &bn, &be, weights);
+        let (dist, path) = self.dijkstra_path_idx(si, di, &bn, &be, weights, None);
         (
             dist,
             path.map(|p| p.iter().map(|&i| self.node_ids[i].clone()).collect()),
@@ -553,14 +801,16 @@ impl Graph {
         b: &str,
         k: usize,
         weights: Option<&[f64]>,
+        h: Option<&[f64]>,
     ) -> Vec<(f64, Vec<String>)> {
         let (ai, bi) = match (self.idx_of.get(a), self.idx_of.get(b)) {
             (Some(&ai), Some(&bi)) => (ai, bi),
             _ => return Vec::new(),
         };
         let n = self.node_ids.len();
+        let first_prune = h.map(|h| (h, self.greedy_ub(ai, bi, &[], &[], weights, h)));
         let (first_dist, first_path) =
-            self.dijkstra_path_idx(ai, bi, &[], &[], weights);
+            self.dijkstra_path_idx(ai, bi, &[], &[], weights, first_prune);
         let first_path = match first_path {
             Some(p) => p,
             None => return Vec::new(),
@@ -593,12 +843,20 @@ impl Graph {
                     }
                 }
                 let banned_nodes: &[usize] = &root[..root.len() - 1];
+                let spur_node = *root.last().unwrap();
+                let spur_prune = h.map(|h| {
+                    (
+                        h,
+                        self.greedy_ub(spur_node, bi, banned_nodes, &banned_edges, weights, h),
+                    )
+                });
                 let (_, spur) = self.dijkstra_path_idx(
-                    *root.last().unwrap(),
+                    spur_node,
                     bi,
                     banned_nodes,
                     &banned_edges,
                     weights,
+                    spur_prune,
                 );
                 let spur = match spur {
                     Some(s) => s,
@@ -672,7 +930,7 @@ impl Graph {
                 return hit.clone();
             }
         }
-        let result = self.candidate_paths_inner(a, b, k, max_ratio, weights);
+        let result = self.candidate_paths_inner(a, b, k, max_ratio, weights, weight_key);
         if let Some(key) = cache_key {
             let mut cache = self.candidate_cache.lock().unwrap();
             if cache.len() >= 60000 {
@@ -690,8 +948,13 @@ impl Graph {
         k: usize,
         max_ratio: f64,
         weights: Option<&[f64]>,
+        weight_key: Option<&str>,
     ) -> Vec<(f64, Vec<String>)> {
-        let mut paths = self.k_shortest(a, b, k, weights);
+        let h = self
+            .idx_of
+            .get(b)
+            .map(|&bi| self.dist_to(bi, weights, weight_key));
+        let mut paths = self.k_shortest(a, b, k, weights, h.as_ref().map(|rc| rc.as_slice()));
         if paths.is_empty() {
             return Vec::new();
         }
@@ -700,7 +963,7 @@ impl Graph {
             && paths.iter().any(|(_, p)| self.path_uses_restricted_pair(p))
         {
             paths = self
-                .k_shortest(a, b, 40, weights)
+                .k_shortest(a, b, 40, weights, h.as_ref().map(|rc| rc.as_slice()))
                 .into_iter()
                 .filter(|(_, p)| !self.path_uses_restricted_pair(p))
                 .collect();
