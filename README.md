@@ -1,0 +1,79 @@
+# rsfare — RouteSearch エンジン Rust 移植
+
+TypeScript エンジン（`api/src/fare.ts` ほか、ブランチ `fix/precompute-r2`）の
+Rust 移植。事前計算（全 2,649 起点 × 2,649 宛先 × 5 車種）を高速に回すため。
+
+## 要件と達成状況
+
+- 現行 TS エンジンと完全一致（近似なし）。検証:
+  - テストベクタ rerun1 6,605 件（ordinary）: source/fares/distance_km/passed 全一致
+  - TS エンジン対照 ランダム 600 ペア × 5 車種 = 3,000 件: breakdown 含め全一致
+    （結果は PROGRESS.md 参照）
+  - meta.bin は TS 生成物とバイト一致。Rust 生成シャードを TS の
+    `decodeRecord` で復元し、エンジン出力と 1,000 レコード一致
+- 入力は現行 JSON データ形式のまま（`api/data` の kv_meta + kv_shards 形式、
+  および assemble 済み形式の両対応）
+- 出力はシャード形式 v1（meta.bin + shard-%05d.bin + manifest-*.jsonl）
+- 起点単位で並列・再開可能（manifest + サイズ確認で完了済み起点をスキップ）
+- 依存は serde_json（preserve_order）と indexmap のみ
+
+## ビルド（Mac / Apple Silicon）
+
+```sh
+cargo build --release
+```
+
+## 事前計算の実行
+
+```sh
+./target/release/rsfare precompute \
+  --data-dir /path/to/api/data \
+  --out-dir /path/to/out \
+  --parallel 10
+```
+
+- 途中停止しても同じコマンドで再開できる（完了済み起点はスキップ）
+- 複数マシン/プロセスに分ける場合は `--worker-id N --workers M`
+  （起点インデックスを M 分割）。manifest は worker×1000+thread ごとに分かれる
+- `--origins ID,ID,...` で起点を限定、`--shard-range A-B` で範囲指定も可
+
+## その他のコマンド
+
+```sh
+# 1件照会
+./target/release/rsfare fare --data-dir <data> <from> <to> <class>
+
+# テストベクタ検証
+./target/release/rsfare verify-vectors --data-dir <data> --vectors <jsonl> --parallel 4
+
+# 1起点の実測
+./target/release/rsfare bench-origin --data-dir <data> --origin TOMEI-01
+```
+
+## 移植方針・判断点
+
+- TS の構造をそのまま写す（fare/graph/fixed/engine/types/shard 対応）。
+  数値は全て f64（JS double）。Map/Set の挿入順は indexmap +
+  serde_json preserve_order で再現。Math.round 互換の丸め。
+  ヒープの同点処理は TS と同一アルゴリズム。
+- departure=null（割引条件判定なし）専用。holidays.ts の出発日時条件は
+  未移植（事前計算は departure=null のみのため）。fares の
+  midnight/holiday スロット自体は公表値・合成規則から計算する。
+- 答え不変の高速化（TS と結果同一、検証済み）:
+  1. 静的構造（region_of / portal_adj / flat_members / net_node_sets /
+     同一視成分 / terminal nets）を一度だけ構築して共有
+  2. leg_fare 結果のスレッドローカルキャッシュ
+  3. kv_chain 探索木の共有: TS は宛先ごとに探索するが、宛先が最初に
+     pop される時点の prev 木は全探索の prev 木と一致し、中断条件
+     （MAX_POPS=8000 / MAX_RELAX=1,500,000）も宛先非依存に再現できる。
+     キーは (from, 車種, mode, bPrimeAware, pair_nets_of の構成)。
+     pair_nets_of は宛先が属する非ポータルネットで変わるため構成を
+     キーに含める
+  4. Dijkstra スクラッチ（dist/prev/stamp/heap）のスレッドローカル再利用
+- 既知の注意点:
+  - extraStrings のソートは JS の UTF-16 順と Rust のバイト順が
+    BMP 内では一致する前提（実データで meta.bin バイト一致を確認済み）
+  - candidate/shortest キャッシュの上限クリア（60,000 / 100,000）は
+    TS と同じ閾値。スレッド間で共有（Mutex）
+  - 座標キー生成（fixed.rs の String(number) 相当）は実データで
+    一致確認済みだが、浮動小数点の文字列表現が変わるデータでは要確認

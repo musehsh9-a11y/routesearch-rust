@@ -1,0 +1,16 @@
+# Rust移植 進捗
+- 2026-12-13 開始。Rust 1.100.1 を ~/workspace/.cargo に導入済み (RUSTUP_HOME=~/workspace/.rustup CARGO_HOME=~/workspace/.cargo)。
+- 方針: TS構造をそのまま移植、数値は全て f64 (JS double互換)。モジュール: types/engine/graph/fixed/fare/shard + main(事前計算CLI)。
+- 状態: types.ts, engine.ts 読了。graph/fixed/fare/shard 読解中。
+- ソース全読了 (fare/graph/fixed/engine/types/shard/common/precompute)。データ形式確認: kv_meta + kv_shards_000..255、nodes 2649、graph nodes 1980/edges 5048、pair entries 430,945 (all class 1,370含む)。
+- 設計: JS Map/Set挿入順をindexmapで再現、serde_json preserve_order、数値全f64、Math.round互換、heap同点処理をTSと同一アルゴリズムで実装。holidays/departure条件は事前計算(departure=null)で不要のため未移植(レビュー要点)。
+- ビルド成功。rerun1 6,605件 (ordinaryのみ) 全項目一致 (source/fares/distance/passed)。所要47秒/2並列 (このVM)。
+- bench-origin TOMEI-01 実行中。TS対照検証 (ランダム600ペアx5車種、breakdown含む) 準備済み /tmp/ts_expected.mjs。
+- 高速化(答え不変): 静的構造(region_of/portal_adj/flat_members/net_node_sets/identity/terminal_nets)をStore.staticsに一度だけ構築。leg_fare結果をスレッドローカルキャッシュ。kv_chain探索木を(from,vc,mode,bPrime,pair_nets構成)で共有: TSは宛先ごとに探索するが、宛先初回pop時点のprev木は全探索と一致し、中断条件(MAX_POPS=8000/MAX_RELAX=1.5M)も宛先非依存に再現できるため。HIRO宛先50件: 80.1s→24.6s、ok/no/sources/shardバイト数同一。rerun1 6,605件再検証も全一致。
+- TOMEI-01全dest bench実行中 (/tmp/bench_tomei.log)。
+- Dijkstraスクラッチ再利用でHIRO区間92s→60s。TOMEI-01全dest実測393s(高速化前)・shard 2,228,351 bytes・ok11,395/no1,850。現行版は区間比で約256s見込み。AOMORI-01/STN-001各500dest約52s。
+- meta.binはTS生成物とバイト一致(125,740 bytes)。Rust生成shardをTS decodeRecordで復元し1,000レコード全一致(breakdown含む)。再開スキップ確認済み。
+- TS対照600ペアx5車種=3,000件の期待値生成完了(TS側17分)。Rust検証実行中。
+- README.md作成。依存はserde_json+indexmapのみ。src合計7,000行。
+- TS対照3,000件 全一致(breakdown含む)。rerun1 6,605件も最終版で再検証し全一致。
+- 検証ベクタを test_vectors_xcheck_3000.jsonl として同梱。

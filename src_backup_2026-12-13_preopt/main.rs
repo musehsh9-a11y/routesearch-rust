@@ -1,0 +1,785 @@
+// rsfare: RouteSearch 料金エンジン Rust 移植 CLI
+//   rsfare precompute --data-dir <api/data> --out-dir <out> [--parallel N]
+//                     [--origins id,id] [--shard-range A-B] [--limit-origins N]
+//                     [--worker-id i --workers N]
+//   rsfare verify-vectors --data-dir <dir> --vectors <jsonl>
+//   rsfare bench-origin --data-dir <dir> --origin <id>
+//   rsfare fare --data-dir <dir> <from> <to> <class>
+mod data;
+mod engine;
+mod fare;
+mod fixed;
+mod graph;
+mod shard;
+mod types;
+
+use data::{load_store, Store};
+use fare::{get_fare, to_class_result, FareResult};
+use shard::{build_meta, encode_meta, encode_shard, validate_encodable, ClassResult};
+use std::collections::{HashMap, HashSet};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+use types::VEHICLE_CLASSES;
+
+fn parse_args(args: &[String]) -> (Vec<String>, HashMap<String, String>, HashSet<String>) {
+    let mut positional = Vec::new();
+    let mut opts: HashMap<String, String> = HashMap::new();
+    let mut flags: HashSet<String> = HashSet::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if let Some(rest) = arg.strip_prefix("--") {
+            if let Some(eq) = rest.find('=') {
+                opts.insert(rest[..eq].to_string(), rest[eq + 1..].to_string());
+            } else if i + 1 < args.len() && !args[i + 1].starts_with("--") {
+                opts.insert(rest.to_string(), args[i + 1].clone());
+                i += 1;
+            } else {
+                flags.insert(rest.to_string());
+            }
+        } else {
+            positional.push(arg.clone());
+        }
+        i += 1;
+    }
+    (positional, opts, flags)
+}
+
+fn collect_extra_strings(store: &Store) -> Vec<String> {
+    // common.mjs collectExtraStrings 相当（集合 → JS sort）
+    let mut set: HashSet<String> = HashSet::new();
+    set.insert(String::new());
+    for n in &store.meta.nodes {
+        set.insert(n.route.clone());
+        set.insert(n.route_name.clone());
+        set.insert(n.company.clone());
+    }
+    if let Some(fixed) = &store.meta.fixed {
+        for (id, net) in &fixed.networks {
+            set.insert(id.clone());
+            set.insert(net.name.clone());
+        }
+        if let Some(pair_networks) = &fixed.pair_networks {
+            for (id, net) in pair_networks {
+                set.insert(id.clone());
+                set.insert(net.name.clone());
+            }
+        }
+    }
+    if let Some(graph) = &store.meta.graph_data {
+        for e in &graph.edges {
+            set.insert(e.route.clone());
+        }
+        for g in graph.nodes.values() {
+            set.insert(g.route.clone());
+            set.insert(g.company.clone());
+        }
+    }
+    let mut out: Vec<String> = set.into_iter().collect();
+    out.sort();
+    out
+}
+
+fn shard_file_name(origin_index: usize) -> String {
+    format!("shard-{origin_index:05}.bin")
+}
+
+fn read_manifests(out_dir: &Path) -> HashMap<usize, serde_json::Value> {
+    let mut by_origin: HashMap<usize, serde_json::Value> = HashMap::new();
+    let entries = match std::fs::read_dir(out_dir) {
+        Ok(e) => e,
+        Err(_) => return by_origin,
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.starts_with("manifest-") && n.ends_with(".jsonl"))
+        .collect();
+    names.sort();
+    for name in names {
+        if let Ok(text) = std::fs::read_to_string(out_dir.join(&name)) {
+            for line in text.lines() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                if let Ok(row) = serde_json::from_str::<serde_json::Value>(line) {
+                    if let Some(idx) = row.get("originIndex").and_then(|v| v.as_u64()) {
+                        by_origin.insert(idx as usize, row);
+                    }
+                }
+            }
+        }
+    }
+    by_origin
+}
+
+fn is_complete(out_dir: &Path, row: Option<&serde_json::Value>, data_version: &str) -> bool {
+    let row = match row {
+        Some(r) => r,
+        None => return false,
+    };
+    if row.get("dataVersion").and_then(|v| v.as_str()) != Some(data_version) {
+        return false;
+    }
+    if row.get("format").and_then(|v| v.as_str()) != Some("bin") {
+        return false;
+    }
+    let file = row
+        .get("file")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| {
+            shard_file_name(row.get("originIndex").and_then(|v| v.as_u64()).unwrap_or(0) as usize)
+        });
+    let bytes = row.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+    match std::fs::metadata(out_dir.join(file)) {
+        Ok(m) => m.len() == bytes && bytes > 0,
+        Err(_) => false,
+    }
+}
+
+fn compute_origin(
+    store: &Store,
+    origin_index: usize,
+    string_set: &HashSet<String>,
+    node_id_set: &HashSet<String>,
+) -> Result<(Vec<Vec<ClassResult>>, usize, usize, HashMap<String, usize>), String> {
+    compute_origin_limited(store, origin_index, string_set, node_id_set, usize::MAX)
+}
+
+fn compute_origin_limited(
+    store: &Store,
+    origin_index: usize,
+    string_set: &HashSet<String>,
+    node_id_set: &HashSet<String>,
+    limit_dests: usize,
+) -> Result<(Vec<Vec<ClassResult>>, usize, usize, HashMap<String, usize>), String> {
+    let origin = &store.meta.nodes[origin_index];
+    let graph = store.graph.as_ref();
+    let mut results: Vec<Vec<ClassResult>> = Vec::with_capacity(store.meta.nodes.len());
+    let mut ok_count = 0usize;
+    let mut no_count = 0usize;
+    let mut source_counts: HashMap<String, usize> = HashMap::new();
+    let progress = std::env::var("RSFARE_PROGRESS").map(|v| v.parse::<usize>().unwrap_or(100)).unwrap_or(0);
+    let t_origin = Instant::now();
+    let skip_dests: usize = std::env::var("RSFARE_SKIP_DESTS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    for (dest_idx, dest) in store
+        .meta
+        .nodes
+        .iter()
+        .skip(skip_dests)
+        .take(limit_dests)
+        .enumerate()
+    {
+        if progress > 0 && (dest_idx + 1) % progress == 0 {
+            eprintln!(
+                "  {} dest {}/{} elapsed={:.1}s",
+                origin.id,
+                dest_idx + 1,
+                store.meta.nodes.len(),
+                t_origin.elapsed().as_secs_f64()
+            );
+        }
+        let mut per_class: Vec<ClassResult> = Vec::with_capacity(5);
+        for vc in VEHICLE_CLASSES {
+            let result = get_fare(store, graph, &origin.id, &dest.id, vc);
+            let cr = to_class_result(result);
+            if let Some(problem) = validate_encodable(&cr, string_set, node_id_set) {
+                return Err(format!(
+                    "encode 不能: {} -> {} ({}): {problem}",
+                    origin.id,
+                    dest.id,
+                    vc.name()
+                ));
+            }
+            match &cr {
+                ClassResult::Ok { source, .. } => {
+                    ok_count += 1;
+                    *source_counts.entry(source.to_string()).or_insert(0) += 1;
+                }
+                ClassResult::Err { .. } => no_count += 1,
+            }
+            per_class.push(cr);
+        }
+        results.push(per_class);
+    }
+    Ok((results, ok_count, no_count, source_counts))
+}
+
+fn cmd_precompute(opts: &HashMap<String, String>) -> i32 {
+    let data_dir = PathBuf::from(opts.get("data-dir").cloned().unwrap_or_else(|| "data".into()));
+    let out_dir = PathBuf::from(
+        opts.get("out-dir")
+            .cloned()
+            .unwrap_or_else(|| "precompute-out".into()),
+    );
+    let parallel: usize = opts
+        .get("parallel")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let worker_id: usize = opts
+        .get("worker-id")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let workers: usize = opts.get("workers").and_then(|v| v.parse().ok()).unwrap_or(1);
+    if workers < 1 || worker_id >= workers || parallel < 1 {
+        eprintln!("--worker-id/--workers/--parallel が不正");
+        return 2;
+    }
+    if let Err(e) = std::fs::create_dir_all(&out_dir) {
+        eprintln!("out-dir 作成失敗: {e}");
+        return 1;
+    }
+    let t_load = Instant::now();
+    let mut store = match load_store(&data_dir) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("データ読み込み失敗: {e}");
+            return 1;
+        }
+    };
+    store.build_proxy_weights();
+    let data_version = store.meta.data_version.clone();
+    let node_count = store.meta.nodes.len();
+    println!(
+        "data_version={data_version} nodes={node_count} dataDir={} outDir={} parallel={parallel} worker={worker_id}/{workers} load={:.1}s",
+        data_dir.display(),
+        out_dir.display(),
+        t_load.elapsed().as_secs_f64()
+    );
+
+    let index_by_id: HashMap<String, usize> = store
+        .meta
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.id.clone(), i))
+        .collect();
+    let mut selected: Vec<usize> = (0..node_count).collect();
+    if let Some(origins) = opts.get("origins") {
+        selected = Vec::new();
+        for id in origins.split(',') {
+            match index_by_id.get(id.trim()) {
+                Some(&i) => selected.push(i),
+                None => {
+                    eprintln!("未知の起点ID: {id}");
+                    return 2;
+                }
+            }
+        }
+    }
+    if let Some(range) = opts.get("shard-range") {
+        let parts: Vec<&str> = range.split('-').collect();
+        if parts.len() != 2 {
+            eprintln!("--shard-range は A-B 形式: {range}");
+            return 2;
+        }
+        let (a, b): (usize, usize) = match (parts[0].parse(), parts[1].parse()) {
+            (Ok(a), Ok(b)) => (a, b),
+            _ => {
+                eprintln!("--shard-range は A-B 形式: {range}");
+                return 2;
+            }
+        };
+        if a > b || b >= node_count {
+            eprintln!("--shard-range が範囲外: {a}-{b} (nodes={node_count})");
+            return 2;
+        }
+        selected.retain(|i| *i >= a && *i <= b);
+    }
+    selected.retain(|i| i % workers == worker_id);
+    if let Some(limit) = opts.get("limit-origins").and_then(|v| v.parse::<usize>().ok()) {
+        selected.truncate(limit);
+    }
+
+    let manifest = read_manifests(&out_dir);
+    for row in manifest.values() {
+        let dv = row.get("dataVersion").and_then(|v| v.as_str()).unwrap_or("");
+        if dv != data_version {
+            eprintln!(
+                "出力先に別 data_version のマニフェストがある: {dv} != {data_version}。出力先を data_version ごとに分けること: {}",
+                out_dir.display()
+            );
+            return 2;
+        }
+    }
+    let done: HashSet<usize> = selected
+        .iter()
+        .copied()
+        .filter(|i| is_complete(&out_dir, manifest.get(i), &data_version))
+        .collect();
+    let todo: Vec<usize> = selected
+        .iter()
+        .copied()
+        .filter(|i| !done.contains(i))
+        .collect();
+    println!(
+        "担当起点 {} 件（完了済み {} / 未計算 {}）",
+        selected.len(),
+        done.len(),
+        todo.len()
+    );
+    if todo.is_empty() {
+        println!("全て完了済み（スキップ）");
+        return 0;
+    }
+
+    let extra_strings = collect_extra_strings(&store);
+    let meta = match build_meta(&data_version, &store.meta.nodes, &extra_strings) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("buildMeta 失敗: {e}");
+            return 1;
+        }
+    };
+    let meta_bytes = match encode_meta(&meta) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("encodeMeta 失敗: {e}");
+            return 1;
+        }
+    };
+    {
+        let tmp = out_dir.join(format!("meta.bin.tmp-{}", std::process::id()));
+        if std::fs::write(&tmp, &meta_bytes).is_err()
+            || std::fs::rename(&tmp, out_dir.join("meta.bin")).is_err()
+        {
+            eprintln!("meta.bin 書き込み失敗");
+            return 1;
+        }
+        println!(
+            "meta.bin {} bytes (extraStrings={}, key=precompute/{data_version}/meta.bin)",
+            meta_bytes.len(),
+            extra_strings.len()
+        );
+    }
+    let string_set: HashSet<String> = meta.strings.iter().cloned().collect();
+    let node_id_set: HashSet<String> = store.meta.nodes.iter().map(|n| n.id.clone()).collect();
+
+    let store = Arc::new(store);
+    let meta = Arc::new(meta);
+    let string_set = Arc::new(string_set);
+    let node_id_set = Arc::new(node_id_set);
+    let todo = Arc::new(todo);
+    let next = Arc::new(AtomicUsize::new(0));
+    let completed = Arc::new(AtomicUsize::new(0));
+    let total_selected = selected.len();
+    let done_count = done.len();
+    let run_start = Instant::now();
+    let mut handles = Vec::new();
+    for tid in 0..parallel {
+        let store = Arc::clone(&store);
+        let meta = Arc::clone(&meta);
+        let string_set = Arc::clone(&string_set);
+        let node_id_set = Arc::clone(&node_id_set);
+        let todo = Arc::clone(&todo);
+        let next = Arc::clone(&next);
+        let completed = Arc::clone(&completed);
+        let out_dir = out_dir.clone();
+        let data_version = data_version.clone();
+        handles.push(std::thread::spawn(move || -> Result<(), String> {
+            let manifest_path = out_dir.join(format!("manifest-{}.jsonl", worker_id * 1000 + tid));
+            let mut manifest_file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&manifest_path)
+                .map_err(|e| format!("manifest open: {e}"))?;
+            loop {
+                let idx = next.fetch_add(1, Ordering::SeqCst);
+                if idx >= todo.len() {
+                    break;
+                }
+                let origin_index = todo[idx];
+                let origin_id = store.meta.nodes[origin_index].id.clone();
+                let t0 = Instant::now();
+                let (results, ok_count, no_count, source_counts) =
+                    compute_origin(&store, origin_index, &string_set, &node_id_set)?;
+                let data = encode_shard(&meta, origin_index, &results)?;
+                let name = shard_file_name(origin_index);
+                let tmp = out_dir.join(format!("{name}.tmp-{}-{tid}", std::process::id()));
+                std::fs::write(&tmp, &data).map_err(|e| format!("shard write: {e}"))?;
+                std::fs::rename(&tmp, out_dir.join(&name))
+                    .map_err(|e| format!("shard rename: {e}"))?;
+                let elapsed_ms = t0.elapsed().as_millis() as u64;
+                let row = serde_json::json!({
+                    "originIndex": origin_index,
+                    "originId": origin_id,
+                    "file": name,
+                    "format": "bin",
+                    "bytes": data.len(),
+                    "okCount": ok_count,
+                    "noAnswerCount": no_count,
+                    "sourceCounts": source_counts,
+                    "elapsedMs": elapsed_ms,
+                    "dataVersion": data_version,
+                    "finishedAt": chrono_now_iso(),
+                });
+                writeln!(manifest_file, "{row}").map_err(|e| format!("manifest write: {e}"))?;
+                manifest_file.flush().ok();
+                let done_now = completed.fetch_add(1, Ordering::SeqCst) + 1;
+                let cum = run_start.elapsed().as_secs_f64();
+                let remaining = todo.len() - done_now;
+                let eta = if remaining > 0 {
+                    cum / done_now as f64 * remaining as f64
+                } else {
+                    0.0
+                };
+                println!(
+                    "[{}/{}] {} idx={} ok={} no={} {} bytes elapsed={:.1}s cum={:.1}s eta={:.1}s",
+                    done_count + done_now,
+                    total_selected,
+                    origin_id,
+                    origin_index,
+                    ok_count,
+                    no_count,
+                    data.len(),
+                    t0.elapsed().as_secs_f64(),
+                    cum,
+                    eta
+                );
+                std::io::stdout().flush().ok();
+            }
+            Ok(())
+        }));
+    }
+    let mut exit = 0;
+    for h in handles {
+        match h.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                eprintln!("ワーカーエラー: {e}（未完了起点は再実行で再開）");
+                exit = 1;
+            }
+            Err(_) => {
+                eprintln!("ワーカースレッドが panic した（未完了起点は再実行で再開）");
+                exit = 1;
+            }
+        }
+    }
+    println!(
+        "--- summary --- wall={:.1}s",
+        run_start.elapsed().as_secs_f64()
+    );
+    exit
+}
+
+fn chrono_now_iso() -> String {
+    // 外部クレートなしで UTC ISO8601 を作る（マニフェストの記録用）
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let (days, rem) = (secs.div_euclid(86400), secs.rem_euclid(86400));
+    let (h, mi, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    // civil from days (Howard Hinnant algorithm)
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{s:02}.000Z")
+}
+
+fn load_store_or_exit(data_dir: &Path) -> Option<Store> {
+    let t = Instant::now();
+    match load_store(data_dir) {
+        Ok(mut s) => {
+            s.build_proxy_weights();
+            eprintln!(
+                "loaded data_version={} nodes={} in {:.1}s",
+                s.meta.data_version,
+                s.meta.nodes.len(),
+                t.elapsed().as_secs_f64()
+            );
+            Some(s)
+        }
+        Err(e) => {
+            eprintln!("データ読み込み失敗: {e}");
+            None
+        }
+    }
+}
+
+fn cmd_verify_vectors(opts: &HashMap<String, String>) -> i32 {
+    let data_dir = PathBuf::from(opts.get("data-dir").cloned().unwrap_or_else(|| "data".into()));
+    let vectors = match opts.get("vectors") {
+        Some(v) => PathBuf::from(v),
+        None => {
+            eprintln!("--vectors が必要");
+            return 2;
+        }
+    };
+    let parallel: usize = opts
+        .get("parallel")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let store = match load_store_or_exit(&data_dir) {
+        Some(s) => Arc::new(s),
+        None => return 1,
+    };
+    let text = match std::fs::read_to_string(&vectors) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("vectors 読み込み失敗: {e}");
+            return 1;
+        }
+    };
+    let lines: Vec<String> = text.lines().filter(|l| !l.trim().is_empty()).map(|l| l.to_string()).collect();
+    let total = lines.len();
+    let lines = Arc::new(lines);
+    let next = Arc::new(AtomicUsize::new(0));
+    let mismatch = Arc::new(AtomicUsize::new(0));
+    let t0 = Instant::now();
+    let mut handles = Vec::new();
+    for _ in 0..parallel.max(1) {
+        let store = Arc::clone(&store);
+        let lines = Arc::clone(&lines);
+        let next = Arc::clone(&next);
+        let mismatch = Arc::clone(&mismatch);
+        handles.push(std::thread::spawn(move || {
+            let graph = store.graph.as_ref();
+            loop {
+                let idx = next.fetch_add(1, Ordering::SeqCst);
+                if idx >= lines.len() {
+                    break;
+                }
+                let v: serde_json::Value = serde_json::from_str(&lines[idx]).unwrap();
+                let from = v["from"].as_str().unwrap_or("");
+                let to = v["to"].as_str().unwrap_or("");
+                let vc = types::VehicleClass::from_name(v["class"].as_str().unwrap_or(""))
+                    .unwrap_or(types::VehicleClass::Ordinary);
+                let result = get_fare(&store, graph, from, to, vc);
+                let mut diffs: Vec<String> = Vec::new();
+                let exp_ok = v["ok"].as_bool().unwrap_or(false);
+                match (&result, exp_ok) {
+                    (FareResult::Ok(body), true) => {
+                        if body.source != v["source"].as_str().unwrap_or("") {
+                            diffs.push(format!("source {} != {}", body.source, v["source"]));
+                        }
+                        for (slot, val) in [
+                            ("normal", body.fares.normal),
+                            ("etc", body.fares.etc),
+                            ("midnight", body.fares.midnight),
+                            ("holiday", body.fares.holiday),
+                        ] {
+                            let exp = v["fares"][slot].as_f64();
+                            if val != exp {
+                                diffs.push(format!("fares.{slot} {val:?} != {exp:?}"));
+                            }
+                        }
+                        let exp_dist = v["distance_km"].as_f64();
+                        if body.distance_km != exp_dist {
+                            diffs.push(format!(
+                                "distance_km {:?} != {:?}",
+                                body.distance_km, exp_dist
+                            ));
+                        }
+                        let exp_passed: Vec<String> = v["passed"]
+                            .as_array()
+                            .map(|arr| {
+                                arr.iter()
+                                    .map(|x| x.as_str().unwrap_or("").to_string())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let got_passed: Vec<String> =
+                            body.passed.iter().map(|(id, _)| id.clone()).collect();
+                        if got_passed != exp_passed {
+                            diffs.push(format!("passed {got_passed:?} != {exp_passed:?}"));
+                        }
+                        if let Some(exp_bd) = v["breakdown"].as_array() {
+                            if body.breakdown.len() != exp_bd.len() {
+                                diffs.push(format!(
+                                    "breakdown len {} != {}",
+                                    body.breakdown.len(),
+                                    exp_bd.len()
+                                ));
+                            } else {
+                                for (got, exp) in body.breakdown.iter().zip(exp_bd.iter()) {
+                                    if got.route_id != exp["route_id"].as_str().unwrap_or("")
+                                        || got.route_name != exp["route_name"].as_str().unwrap_or("")
+                                        || got.company_id != exp["company_id"].as_str().unwrap_or("")
+                                        || Some(got.km) != exp["km"].as_f64()
+                                        || Some(got.fare_share) != exp["fare_share"].as_f64()
+                                    {
+                                        diffs.push(format!(
+                                            "breakdown {got:?} != {exp}"
+                                        ));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    (FareResult::Err(reason), false) => {
+                        let exp_reason = v["reason"].as_str().unwrap_or("");
+                        if !exp_reason.is_empty() && reason != exp_reason {
+                            diffs.push(format!("reason {reason} != {exp_reason}"));
+                        }
+                    }
+                    (FareResult::Ok(_), false) => {
+                        diffs.push("ok=true != expected ok=false".to_string());
+                    }
+                    (FareResult::Err(reason), true) => {
+                        diffs.push(format!("ok=false ({reason}) != expected ok=true"));
+                    }
+                }
+                if !diffs.is_empty() {
+                    let n = mismatch.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n <= 50 {
+                        println!(
+                            "MISMATCH {from} -> {to} ({}): {}",
+                            vc.name(),
+                            diffs.join("; ")
+                        );
+                    }
+                }
+            }
+        }));
+    }
+    for h in handles {
+        let _ = h.join();
+    }
+    let mm = mismatch.load(Ordering::SeqCst);
+    println!(
+        "verify-vectors: total={total} match={} mismatch={mm} elapsed={:.1}s",
+        total - mm,
+        t0.elapsed().as_secs_f64()
+    );
+    if mm == 0 {
+        0
+    } else {
+        1
+    }
+}
+
+fn cmd_bench_origin(opts: &HashMap<String, String>) -> i32 {
+    let data_dir = PathBuf::from(opts.get("data-dir").cloned().unwrap_or_else(|| "data".into()));
+    let origin_id = match opts.get("origin") {
+        Some(o) => o.clone(),
+        None => {
+            eprintln!("--origin が必要");
+            return 2;
+        }
+    };
+    let store = match load_store_or_exit(&data_dir) {
+        Some(s) => s,
+        None => return 1,
+    };
+    let origin_index = match store.meta.node_by_id.get(&origin_id) {
+        Some(&i) => i,
+        None => {
+            eprintln!("未知の起点ID: {origin_id}");
+            return 2;
+        }
+    };
+    let extra = collect_extra_strings(&store);
+    let meta = build_meta(&store.meta.data_version, &store.meta.nodes, &extra).unwrap();
+    let string_set: HashSet<String> = meta.strings.iter().cloned().collect();
+    let node_id_set: HashSet<String> = store.meta.nodes.iter().map(|n| n.id.clone()).collect();
+    let limit_dests = opts
+        .get("limit-dests")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(usize::MAX);
+    let t0 = Instant::now();
+    match compute_origin_limited(&store, origin_index, &string_set, &node_id_set, limit_dests) {
+        Ok((results, ok, no, sources)) => {
+            let elapsed = t0.elapsed().as_secs_f64();
+            let shard = encode_shard(&meta, origin_index, &results).unwrap();
+            println!(
+                "bench-origin {origin_id} idx={origin_index} dest={} ok={ok} no={no} sources={sources:?} shard={} bytes elapsed={elapsed:.2}s",
+                store.meta.nodes.len(),
+                shard.len()
+            );
+            eprintln!("stages: {}", fare::stats::report());
+            println!(
+                "extrapolation: 2649 origins x {elapsed:.2}s = {:.1} core-days; /10 parallel = {:.1} days (this machine, single-thread origin)",
+                2649.0 * elapsed / 86400.0,
+                2649.0 * elapsed / 86400.0 / 10.0
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("計算エラー: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_fare(positional: &[String], opts: &HashMap<String, String>) -> i32 {
+    if positional.len() < 3 {
+        eprintln!("usage: rsfare fare --data-dir <dir> <from> <to> <class>");
+        return 2;
+    }
+    let data_dir = PathBuf::from(opts.get("data-dir").cloned().unwrap_or_else(|| "data".into()));
+    let store = match load_store_or_exit(&data_dir) {
+        Some(s) => s,
+        None => return 1,
+    };
+    let vc = types::VehicleClass::from_name(&positional[2]).unwrap_or(types::VehicleClass::Ordinary);
+    let t0 = Instant::now();
+    let result = get_fare(&store, store.graph.as_ref(), &positional[0], &positional[1], vc);
+    match result {
+        FareResult::Ok(body) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "ok": true,
+                    "source": body.source,
+                    "fares": {
+                        "normal": body.fares.normal,
+                        "etc": body.fares.etc,
+                        "midnight": body.fares.midnight,
+                        "holiday": body.fares.holiday,
+                    },
+                    "distance_km": body.distance_km,
+                    "passed": body.passed.iter().map(|(id, _)| id).collect::<Vec<_>>(),
+                    "breakdown": body.breakdown.iter().map(|r| serde_json::json!({
+                        "route_id": r.route_id, "route_name": r.route_name,
+                        "company_id": r.company_id, "km": r.km, "fare_share": r.fare_share,
+                    })).collect::<Vec<_>>(),
+                    "elapsed_ms": t0.elapsed().as_millis(),
+                })
+            );
+            0
+        }
+        FareResult::Err(reason) => {
+            println!(
+                "{}",
+                serde_json::json!({"ok": false, "reason": reason, "elapsed_ms": t0.elapsed().as_millis()})
+            );
+            0
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        eprintln!("usage: rsfare <precompute|verify-vectors|bench-origin|fare> [options]");
+        std::process::exit(2);
+    }
+    let (positional, opts, _flags) = parse_args(&args[1..]);
+    let code = match args[0].as_str() {
+        "precompute" => cmd_precompute(&opts),
+        "verify-vectors" => cmd_verify_vectors(&opts),
+        "bench-origin" => cmd_bench_origin(&opts),
+        "fare" => cmd_fare(&positional, &opts),
+        other => {
+            eprintln!("不明なサブコマンド: {other}");
+            2
+        }
+    };
+    std::process::exit(code);
+}

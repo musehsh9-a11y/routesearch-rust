@@ -1,0 +1,3042 @@
+// fare.ts の移植（departure=null 前提。conditions/applied/holidays は
+// 事前計算で使わないため未移植。評価順・予算・ガードは TS と同一）
+use crate::data::Store;
+use crate::engine::*;
+use crate::fixed::*;
+use crate::graph::{AdjEntry, Graph};
+use crate::shard::BreakdownRow;
+use crate::types::*;
+use indexmap::{IndexMap, IndexSet};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+#[derive(Clone, Debug)]
+pub struct FareBody {
+    pub source: &'static str,
+    pub distance_km: Option<f64>,
+    pub fares: FareSet,
+    pub breakdown: Vec<BreakdownRow>,
+    pub passed: Vec<(String, String)>,
+}
+
+pub enum FareResult {
+    Ok(FareBody),
+    Err(String),
+}
+
+fn node_ref(store: &Store, graph: Option<&Graph>, id: &str) -> (String, String, String) {
+    // (name, route, company)
+    if let Some(&i) = store.meta.node_by_id.get(id) {
+        let n = &store.meta.nodes[i];
+        return (n.name.clone(), n.route.clone(), n.company.clone());
+    }
+    match graph.and_then(|g| g.node_meta.get(id)) {
+        Some(g) => (g.name.clone(), g.route.clone(), g.company.clone()),
+        None => (id.to_string(), String::new(), String::new()),
+    }
+}
+
+fn node_name(store: &Store, graph: Option<&Graph>, id: &str) -> String {
+    if let Some(&i) = store.meta.node_by_id.get(id) {
+        return store.meta.nodes[i].name.clone();
+    }
+    graph
+        .and_then(|g| g.node_meta.get(id))
+        .map(|g| g.name.clone())
+        .unwrap_or_else(|| id.to_string())
+}
+
+pub fn formula_fare(segs: &[Segment], vc: VehicleClass, terminal: f64) -> FareSet {
+    FareSet {
+        normal: Some(
+            takaido_normal(segs, vc, false)
+                .unwrap_or_else(|| base_fare(segs, vc, false, terminal)),
+        ),
+        etc: Some(
+            takaido_normal(segs, vc, true)
+                .unwrap_or_else(|| base_fare(segs, vc, true, terminal)),
+        ),
+        midnight: Some(
+            takaido_midnight(segs, vc)
+                .unwrap_or_else(|| midnight_fare_capped(segs, vc, terminal)),
+        ),
+        holiday: takaido_holiday(segs, vc).or_else(|| holiday_fare(segs, vc, terminal)),
+    }
+}
+
+fn formula_fare_raw(segs: &[Segment], vc: VehicleClass, terminal: f64) -> (f64, f64) {
+    (
+        takaido_normal_raw(segs, vc, false)
+            .unwrap_or_else(|| base_fare_raw(segs, vc, false, terminal)),
+        takaido_normal_raw(segs, vc, true)
+            .unwrap_or_else(|| base_fare_raw(segs, vc, true, terminal)),
+    )
+}
+
+pub fn route_fare(steps: &[Step], vc: VehicleClass, terminal: f64) -> FareSet {
+    let segs: Vec<Segment> = steps
+        .iter()
+        .map(|s| Segment {
+            km: s.km,
+            cls: s.cls,
+            route: Some(s.route.clone()),
+        })
+        .collect();
+    if overlaps_triton(steps) {
+        return FareSet {
+            normal: triton_normal(steps, vc, false),
+            etc: triton_normal(steps, vc, true),
+            midnight: triton_midnight(steps, vc),
+            holiday: triton_holiday(steps, vc),
+        };
+    }
+    if overlaps_fixed(steps) {
+        return FareSet {
+            normal: fixed_normal(steps, vc),
+            etc: Some(base_fare(&segs, vc, true, TERMINAL)),
+            midnight: fixed_midnight(steps, vc),
+            holiday: fixed_holiday(steps, vc),
+        };
+    }
+    if overlaps_iwakuni(steps) {
+        return FareSet {
+            normal: iwakuni_normal(steps, vc, false),
+            etc: iwakuni_normal(steps, vc, true),
+            midnight: iwakuni_midnight(steps, vc),
+            holiday: iwakuni_holiday(steps, vc),
+        };
+    }
+    formula_fare(&segs, vc, terminal)
+}
+
+const SECTION_FARE_ROUTES: &[&str] = &[
+    "KENODO",
+    "KEN_O",
+    "GAIKAN",
+    "MEIKAN",
+    "HIGASHI_MITO",
+    "KEIYO",
+    "CHIBA_TOGANE",
+    "FUTTSU_TATEYAMA",
+    "TATEYAMA",
+    "DAISANKEIHIN",
+    "YOKOHAMA_SHINDO",
+    "YOKOYOKO",
+    "SENDAI_HOKUBU",
+    "SENDAI_NANBU",
+    "SENDAI_TOBU",
+    "SANRIKU",
+    "HIROSHIMA_IWAKUNI",
+];
+
+fn zone_of_hop(from: &str, to: &str) -> Option<&'static str> {
+    const SAPPORO: &[(&str, &str)] = &[
+        ("DOO-23", "DOO-39"),
+        ("DOO-39", "DOO-40"),
+        ("DOO-40", "DOO-24"),
+        ("DOO-23", "DOO-24"),
+        ("DOO-24", "SAPPORO_OTARU-01"),
+        ("SAPPORO_OTARU-06", "SAPPORO_OTARU-07"),
+        ("SAPPORO_OTARU-07", "SAPPORO_OTARU-08"),
+        ("SAPPORO_OTARU-08", "SAPPORO_OTARU-09"),
+        ("SAPPORO_OTARU-09", "SAPPORO_OTARU-01"),
+    ];
+    for (a, b) in SAPPORO {
+        if (from == *a && to == *b) || (from == *b && to == *a) {
+            return Some("sapporo");
+        }
+    }
+    if (from == "TWN-KYUSHU_MINAMI-32" && to == "SUPP-FREE19-081")
+        || (from == "SUPP-FREE19-081" && to == "TWN-KYUSHU_MINAMI-32")
+    {
+        return Some("nobeoka");
+    }
+    None
+}
+
+fn zone_fare_pair(zone: &str) -> Option<(&'static str, &'static str)> {
+    match zone {
+        "sapporo" => Some(("DOO-23", "SAPPORO_OTARU-01")),
+        "nobeoka" => Some(("TWN-KYUSHU_MINAMI-32", "TWN-KYUSHU_MINAMI-44")),
+        _ => None,
+    }
+}
+
+fn matrix_corrected_steps(
+    steps: &[Step],
+    from: &str,
+    to: &str,
+    matrix: Option<&MatrixData>,
+) -> Vec<Step> {
+    let matrix = match matrix {
+        Some(m) => m,
+        None => return steps.to_vec(),
+    };
+    let total_km: f64 = steps.iter().map(|s| s.km).sum();
+    if total_km <= 0.0 {
+        return steps.to_vec();
+    }
+    let key = if from < to {
+        format!("{from}\0{to}")
+    } else {
+        format!("{to}\0{from}")
+    };
+    let corrected = match matrix.pairs.get(&key) {
+        Some(c) => *c,
+        None => return steps.to_vec(),
+    };
+    if corrected <= 0.0 || (corrected - total_km).abs() < 0.001 {
+        return steps.to_vec();
+    }
+    let f = corrected / total_km;
+    steps
+        .iter()
+        .map(|s| Step {
+            km: s.km * f,
+            ..s.clone()
+        })
+        .collect()
+}
+
+const TERMINAL_DAINI_KEIHAN: f64 = 250.0;
+
+#[derive(Clone)]
+struct Atom {
+    kind: AtomKind,
+    route: String,
+    from: String,
+    to: String,
+    segs: Vec<Segment>,
+    zone: Option<&'static str>,
+    subs: Option<Vec<Atom>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum AtomKind {
+    Zone,
+    Section,
+}
+
+enum Unit {
+    Atom(Atom),
+    Pool(Vec<Segment>),
+}
+
+pub fn composed_route_fare(
+    store: &Store,
+    graph: &Graph,
+    path: &[String],
+    steps: &[Step],
+    vc: VehicleClass,
+) -> FareSet {
+    if overlaps_triton(steps) || overlaps_fixed(steps) || overlaps_iwakuni(steps) {
+        return route_fare(steps, vc, TERMINAL);
+    }
+    let priced: Vec<&Step> = steps.iter().filter(|s| s.km > 0.0).collect();
+    let terminal = if !priced.is_empty()
+        && priced.iter().all(|s| &*s.route == "DAINI_KEIHAN")
+    {
+        TERMINAL_DAINI_KEIHAN
+    } else {
+        TERMINAL
+    };
+
+    let mut units: Vec<Unit> = Vec::new();
+    let mut cur: Option<Atom> = None;
+    fn flush(units: &mut Vec<Unit>, cur: &mut Option<Atom>) {
+        if let Some(atom) = cur.take() {
+            units.push(Unit::Atom(atom));
+        }
+    }
+    fn push_pool(units: &mut Vec<Unit>, segs: &[Segment]) {
+        match units.last_mut() {
+            Some(Unit::Pool(existing)) => existing.extend_from_slice(segs),
+            _ => units.push(Unit::Pool(segs.to_vec())),
+        }
+    }
+    for hop in graph.path_hops(path) {
+        let hop_zone = zone_of_hop(&hop.from, &hop.to);
+        if let Some(zone) = hop_zone {
+            let extend = matches!(&cur, Some(c) if c.kind == AtomKind::Zone && c.zone == Some(zone));
+            if extend {
+                let c = cur.as_mut().unwrap();
+                c.to = hop.to.clone();
+                c.segs.extend_from_slice(&hop.segs);
+            } else {
+                flush(&mut units, &mut cur);
+                cur = Some(Atom {
+                    kind: AtomKind::Zone,
+                    route: String::new(),
+                    from: hop.from.clone(),
+                    to: hop.to.clone(),
+                    segs: hop.segs.clone(),
+                    zone: Some(zone),
+                    subs: None,
+                });
+            }
+        } else if SECTION_FARE_ROUTES.contains(&&*hop.route) {
+            let extend = matches!(&cur, Some(c) if c.kind == AtomKind::Section && c.route == &*hop.route);
+            if extend {
+                let c = cur.as_mut().unwrap();
+                c.to = hop.to.clone();
+                c.segs.extend_from_slice(&hop.segs);
+            } else {
+                flush(&mut units, &mut cur);
+                cur = Some(Atom {
+                    kind: AtomKind::Section,
+                    route: hop.route.to_string(),
+                    from: hop.from.clone(),
+                    to: hop.to.clone(),
+                    segs: hop.segs.clone(),
+                    zone: None,
+                    subs: None,
+                });
+            }
+        } else {
+            flush(&mut units, &mut cur);
+            push_pool(&mut units, &hop.segs);
+        }
+    }
+    flush(&mut units, &mut cur);
+
+    // FIX23: 0km ギャップで分断された同一路線 section atom の結合
+    let mut merged_units: Vec<Unit> = Vec::new();
+    for u in units {
+        let mut consumed = false;
+        if let Unit::Atom(atom) = &u {
+            if atom.kind == AtomKind::Section {
+                let n = merged_units.len();
+                if n >= 2 {
+                    let mergeable = match (&merged_units[n - 1], &merged_units[n - 2]) {
+                        (Unit::Pool(gap), Unit::Atom(prev)) => {
+                            gap.iter().all(|s| s.km == 0.0)
+                                && prev.kind == AtomKind::Section
+                                && prev.route == atom.route
+                        }
+                        _ => false,
+                    };
+                    if mergeable {
+                        let gap = match merged_units.remove(n - 1) {
+                            Unit::Pool(g) => g,
+                            _ => unreachable!(),
+                        };
+                        let prev = match merged_units.remove(n - 2) {
+                            Unit::Atom(a) => a,
+                            _ => unreachable!(),
+                        };
+                        let mut segs = prev.segs.clone();
+                        segs.extend_from_slice(&gap);
+                        segs.extend_from_slice(&atom.segs);
+                        let mut subs = prev.subs.clone().unwrap_or_else(|| vec![prev.clone()]);
+                        subs.push(atom.clone());
+                        merged_units.push(Unit::Atom(Atom {
+                            kind: AtomKind::Section,
+                            route: atom.route.clone(),
+                            from: prev.from.clone(),
+                            to: atom.to.clone(),
+                            segs,
+                            zone: None,
+                            subs: Some(subs),
+                        }));
+                        consumed = true;
+                    }
+                }
+            }
+        }
+        if !consumed {
+            merged_units.push(u);
+        }
+    }
+
+    let mut atoms: Vec<Atom> = Vec::new();
+    let mut base_pool: Vec<Segment> = Vec::new();
+    for u in merged_units {
+        match u {
+            Unit::Atom(a) => atoms.push(a),
+            Unit::Pool(segs) => base_pool.extend_from_slice(&segs),
+        }
+    }
+    if atoms.is_empty() {
+        return route_fare(
+            &matrix_corrected_steps(
+                steps,
+                &path[0],
+                &path[path.len() - 1],
+                store.meta.matrix.as_ref(),
+            ),
+            vc,
+            terminal,
+        );
+    }
+
+    #[derive(Clone, Copy)]
+    struct Covered {
+        n: Option<f64>,
+        e: Option<f64>,
+        m: Option<f64>,
+        h: Option<f64>,
+    }
+    // finalAtoms と prefetched（index 対応）
+    let mut final_atoms: Vec<Atom> = Vec::new();
+    let mut prefetched: Vec<Option<PairFare>> = Vec::new();
+    for atom in atoms {
+        if atom.kind == AtomKind::Section && atom.subs.is_some() {
+            let pair = store.pairs.get(&atom.from, &atom.to, vc);
+            if let Some(p) = pair {
+                if p.n.is_some() || p.e.is_some() {
+                    final_atoms.push(atom);
+                    prefetched.push(Some(p));
+                    continue;
+                }
+            }
+            for sub in atom.subs.clone().unwrap() {
+                final_atoms.push(sub);
+                prefetched.push(None);
+            }
+        } else {
+            final_atoms.push(atom);
+            prefetched.push(None);
+        }
+    }
+    let mut covered: Vec<Option<Covered>> = vec![None; final_atoms.len()];
+    let mut zone_fares: HashMap<&'static str, Option<PairFare>> = HashMap::new();
+    for (i, atom) in final_atoms.iter().enumerate() {
+        let pair: Option<PairFare> = if prefetched[i].is_some() {
+            prefetched[i]
+        } else if atom.kind == AtomKind::Zone {
+            let zone = atom.zone.unwrap_or("sapporo");
+            let entry = zone_fares.entry(zone).or_insert_with(|| {
+                zone_fare_pair(zone).and_then(|zp| {
+                    store
+                        .pairs
+                        .get(zp.0, zp.1, vc)
+                        .or_else(|| store.pairs.get(zp.1, zp.0, vc))
+                })
+            });
+            *entry
+        } else {
+            store.pairs.get(&atom.from, &atom.to, vc)
+        };
+        let pair = match pair {
+            Some(p) if p.n.is_some() || p.e.is_some() => p,
+            _ => continue,
+        };
+        covered[i] = Some(Covered {
+            n: pair.n,
+            e: pair.e,
+            m: pair.m.or(pair.e),
+            h: pair.h.or(pair.e),
+        });
+    }
+    if covered.iter().all(|c| c.is_none()) {
+        return route_fare(
+            &matrix_corrected_steps(
+                steps,
+                &path[0],
+                &path[path.len() - 1],
+                store.meta.matrix.as_ref(),
+            ),
+            vc,
+            terminal,
+        );
+    }
+
+    let mut out = FareSet::default();
+    for slot in 0..4 {
+        let mut fixed_sum = 0.0;
+        let mut pool: Vec<Segment> = base_pool.clone();
+        for (i, atom) in final_atoms.iter().enumerate() {
+            let cov_val = covered[i].and_then(|cov| match slot {
+                0 => cov.n,
+                1 => cov.e,
+                2 => cov.m,
+                _ => cov.h,
+            });
+            match cov_val {
+                Some(v) => fixed_sum += v,
+                None => pool.extend_from_slice(&atom.segs),
+            }
+        }
+        let value: Option<f64> = if pool.is_empty() {
+            Some(fixed_sum)
+        } else if slot == 0 || slot == 1 {
+            let pool_km: f64 = pool.iter().map(|s| s.km).sum();
+            if pool_km <= 0.0 {
+                Some(fixed_sum)
+            } else {
+                let raw = formula_fare_raw(&pool, vc, terminal);
+                Some(round_final(fixed_sum + if slot == 0 { raw.0 } else { raw.1 }))
+            }
+        } else {
+            let f = formula_fare(&pool, vc, terminal);
+            let fv = if slot == 2 { f.midnight } else { f.holiday };
+            fv.map(|v| fixed_sum + v)
+        };
+        match slot {
+            0 => out.normal = value,
+            1 => out.etc = value,
+            2 => out.midnight = value,
+            _ => out.holiday = value,
+        }
+    }
+    out
+}
+
+fn build_breakdown(
+    store: &Store,
+    steps: &[Step],
+    normal_fare: f64,
+    vc: VehicleClass,
+) -> Vec<BreakdownRow> {
+    let mut by_route: IndexMap<String, (f64, f64)> = IndexMap::new();
+    for s in steps {
+        let cur = by_route.entry(s.route.to_string()).or_insert((0.0, 0.0));
+        cur.0 += s.km;
+        cur.1 += s.km * rate(s.cls, vc, false);
+    }
+    let total_v: f64 = by_route.values().map(|r| r.1).sum();
+    struct Row {
+        route_id: String,
+        route_name: String,
+        company_id: String,
+        km: f64,
+        fare_share: f64,
+        v: f64,
+    }
+    let mut rows: Vec<Row> = by_route
+        .iter()
+        .map(|(route_id, r)| {
+            let (route_name, company) = store
+                .first_node_by_route
+                .get(route_id)
+                .cloned()
+                .unwrap_or_else(|| (route_id.clone(), String::new()));
+            Row {
+                route_id: route_id.clone(),
+                route_name,
+                company_id: company,
+                km: js_round(r.0 * 10.0) / 10.0,
+                fare_share: if total_v > 0.0 {
+                    round10(normal_fare * r.1 / total_v)
+                } else {
+                    0.0
+                },
+                v: r.1,
+            }
+        })
+        .collect();
+    if !rows.is_empty() && total_v > 0.0 {
+        let diff = normal_fare - rows.iter().map(|r| r.fare_share).sum::<f64>();
+        if diff != 0.0 {
+            let mut max_idx = 0usize;
+            for i in 1..rows.len() {
+                if rows[i].v > rows[max_idx].v {
+                    max_idx = i;
+                }
+            }
+            rows[max_idx].fare_share += diff;
+        }
+    }
+    rows.into_iter()
+        .map(|r| BreakdownRow {
+            route_id: r.route_id,
+            route_name: r.route_name,
+            company_id: r.company_id,
+            km: r.km,
+            fare_share: r.fare_share,
+        })
+        .collect()
+}
+
+#[derive(Clone)]
+pub struct LegResult {
+    pub fares: FareSet,
+    pub dist: f64,
+    pub path: Vec<String>,
+    pub steps: Vec<Step>,
+}
+
+fn compliant_shortest_leg(
+    store: &Store,
+    graph: &Graph,
+    a: &str,
+    b: &str,
+    vc: VehicleClass,
+) -> Option<LegResult> {
+    let (dist, path) = graph.shortest_path(a, b)?;
+    if graph.path_uses_restricted_pair(&path) {
+        return None;
+    }
+    let steps = graph.path_steps(&path);
+    let f = composed_route_fare(store, graph, &path, &steps, vc);
+    if f.normal.is_none() {
+        return None;
+    }
+    Some(LegResult {
+        fares: f,
+        dist: js_round(dist * 10.0) / 10.0,
+        path,
+        steps,
+    })
+}
+
+pub fn proxy_edge_weight(e: &AdjEntry, vc: VehicleClass) -> f64 {
+    if e.parts.is_empty() {
+        return 0.0;
+    }
+    let mut v = 0.0;
+    for (km, cls, _) in &e.parts {
+        v += km * rate(*cls, vc, false);
+    }
+    if v > 0.0 {
+        v
+    } else {
+        e.km * rate(RateClass::Normal, vc, false)
+    }
+}
+
+/// leg_fare は (a,b,vc,flags) の決定的関数。TS はキャッシュしないが、
+/// 結果は同一なのでスレッドローカルにキャッシュする（答え不変の高速化）。
+fn leg_fare(
+    store: &Store,
+    graph: Option<&Graph>,
+    a: &str,
+    b: &str,
+    vc: VehicleClass,
+    fare_candidates: bool,
+    compliant_fallback: bool,
+) -> Option<LegResult> {
+    use std::cell::RefCell;
+    thread_local! {
+        static LEG_CACHE: RefCell<HashMap<(String, String, u8, bool, bool), Option<LegResult>>> =
+            RefCell::new(HashMap::new());
+    }
+    let key = (
+        a.to_string(),
+        b.to_string(),
+        vc as u8,
+        fare_candidates,
+        compliant_fallback,
+    );
+    if let Some(hit) = LEG_CACHE.with(|c| c.borrow().get(&key).cloned()) {
+        return hit;
+    }
+    let result = leg_fare_uncached(store, graph, a, b, vc, fare_candidates, compliant_fallback);
+    LEG_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        if cache.len() >= 300_000 {
+            cache.clear();
+        }
+        cache.insert(key, result.clone());
+    });
+    result
+}
+
+fn leg_fare_uncached(
+    store: &Store,
+    graph: Option<&Graph>,
+    a: &str,
+    b: &str,
+    vc: VehicleClass,
+    fare_candidates: bool,
+    compliant_fallback: bool,
+) -> Option<LegResult> {
+    if a == b {
+        return Some(LegResult {
+            fares: FareSet {
+                normal: Some(0.0),
+                etc: Some(0.0),
+                midnight: Some(0.0),
+                holiday: Some(0.0),
+            },
+            dist: 0.0,
+            path: vec![a.to_string()],
+            steps: Vec::new(),
+        });
+    }
+    if let Some(pair) = store.pairs.get(a, b, vc) {
+        if pair.n.is_some() || pair.e.is_some() {
+            let mut path = vec![a.to_string(), b.to_string()];
+            let mut dist = pair.d.unwrap_or(0.0);
+            let mut steps: Vec<Step> = Vec::new();
+            if let Some(g) = graph {
+                if let Some((sp_dist, sp_path)) = g.shortest_path(a, b) {
+                    path = sp_path.clone();
+                    dist = js_round(sp_dist * 10.0) / 10.0;
+                    steps = g.path_steps(&sp_path);
+                }
+            }
+            return Some(LegResult {
+                fares: FareSet {
+                    normal: pair.n,
+                    etc: pair.e,
+                    midnight: pair.m,
+                    holiday: pair.h,
+                },
+                dist,
+                path,
+                steps,
+            });
+        }
+    }
+    let graph = graph?;
+    let _t = std::time::Instant::now();
+    let dist_cands = graph.candidate_paths(a, b, 5, 2.0, None, None);
+    stats::add(6, _t.elapsed().as_nanos());
+    if dist_cands.is_empty() {
+        if compliant_fallback {
+            if let Some(fb) = compliant_shortest_leg(store, graph, a, b, vc) {
+                return Some(fb);
+            }
+        }
+        return None;
+    }
+    let mut candidates = dist_cands.clone();
+    if fare_candidates {
+        let weights = store
+            .proxy_weights
+            .as_ref()
+            .map(|w| &w[vc.idx()]);
+        let weight_key = format!("proxy:{}", vc.name());
+        let mut seen_paths: HashSet<String> = dist_cands
+            .iter()
+            .map(|c| c.1.join("\0"))
+            .collect();
+        let _t = std::time::Instant::now();
+        let proxy_cands =
+            graph.candidate_paths(a, b, 10, 1.5, weights.map(|w| w.as_slice()), Some(&weight_key));
+        stats::add(6, _t.elapsed().as_nanos());
+        for c in proxy_cands {
+            if candidates.len() >= 16 {
+                break;
+            }
+            let key = c.1.join("\0");
+            if seen_paths.contains(&key) {
+                continue;
+            }
+            seen_paths.insert(key);
+            candidates.push((graph.path_distance(&c.1), c.1));
+        }
+    }
+    let mut best: Option<(FareSet, (f64, Vec<String>))> = None;
+    for cand in &candidates {
+        let steps = graph.path_steps(&cand.1);
+        let _t = std::time::Instant::now();
+        let f = composed_route_fare(store, graph, &cand.1, &steps, vc);
+        stats::add(7, _t.elapsed().as_nanos());
+        if f.normal.is_none() {
+            continue;
+        }
+        let better = match &best {
+            None => true,
+            Some((bf, _)) => f.normal.unwrap() < bf.normal.unwrap(),
+        };
+        if better {
+            best = Some((f, cand.clone()));
+        }
+    }
+    let (fares, cand) = match best {
+        Some(b) => b,
+        None => {
+            if compliant_fallback {
+                if let Some(fb) = compliant_shortest_leg(store, graph, a, b, vc) {
+                    return Some(fb);
+                }
+            }
+            return None;
+        }
+    };
+    Some(LegResult {
+        fares,
+        dist: js_round(cand.0 * 10.0) / 10.0,
+        path: cand.1.clone(),
+        steps: graph.path_steps(&cand.1),
+    })
+}
+
+#[derive(Clone)]
+struct CompLeg {
+    leg: LegResult,
+    from: String,
+    to: String,
+    flat_net: Option<String>,
+    pair_net: Option<String>,
+    portal: bool,
+}
+
+impl CompLeg {
+    fn new(leg: LegResult, from: &str, to: &str) -> CompLeg {
+        CompLeg {
+            leg,
+            from: from.to_string(),
+            to: to.to_string(),
+            flat_net: None,
+            pair_net: None,
+            portal: false,
+        }
+    }
+}
+
+struct CompResult {
+    fares: FareSet,
+    dist: f64,
+    path: Vec<String>,
+    legs: Vec<CompLeg>,
+}
+
+fn kv_only_leg(
+    store: &Store,
+    a: &str,
+    b: &str,
+    vc: VehicleClass,
+) -> Option<LegResult> {
+    if a == b {
+        return Some(LegResult {
+            fares: FareSet {
+                normal: Some(0.0),
+                etc: Some(0.0),
+                midnight: Some(0.0),
+                holiday: Some(0.0),
+            },
+            dist: 0.0,
+            path: vec![a.to_string()],
+            steps: Vec::new(),
+        });
+    }
+    let pair = store.pairs.get(a, b, vc)?;
+    if pair.n.is_none() && pair.e.is_none() {
+        return None;
+    }
+    Some(LegResult {
+        fares: FareSet {
+            normal: pair.n,
+            etc: pair.e,
+            midnight: pair.m,
+            holiday: pair.h,
+        },
+        dist: pair.d.unwrap_or(0.0),
+        path: vec![a.to_string(), b.to_string()],
+        steps: Vec::new(),
+    })
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ComposeMode {
+    Normal,
+    Etc,
+}
+
+struct Budget {
+    evals: i64,
+    max_evals: i64,
+    pops: i64,
+    max_pops: i64,
+}
+
+fn compose_across_regions(
+    store: &Store,
+    graph: Option<&Graph>,
+    from: &str,
+    to: &str,
+    vc: VehicleClass,
+    allow_multi: bool,
+) -> Option<CompResult> {
+    let terminal_nets = &store.statics.terminal_nets;
+    let run_mode = |mode: ComposeMode| -> Option<CompResult> {
+        let light = compose_run(
+            store,
+            graph,
+            from,
+            to,
+            vc,
+            mode,
+            false,
+            &mut Budget {
+                evals: 0,
+                max_evals: 0,
+                pops: 0,
+                max_pops: 40,
+            },
+            false,
+        );
+        let light_uses_terminal_net = match &light {
+            Some(l) => l
+                .legs
+                .iter()
+                .any(|leg| leg.pair_net.as_ref().map(|n| terminal_nets.contains_key(n)).unwrap_or(false)),
+            None => false,
+        };
+        let mut heavy_budget = if light.is_some() {
+            Budget {
+                evals: 0,
+                max_evals: if light_uses_terminal_net { 48 } else { 16 },
+                pops: 0,
+                max_pops: if light_uses_terminal_net { 48 } else { 16 },
+            }
+        } else {
+            Budget {
+                evals: 0,
+                max_evals: 48,
+                pops: 0,
+                max_pops: 48,
+            }
+        };
+        let mut heavy = compose_run(store, graph, from, to, vc, mode, true, &mut heavy_budget, false);
+        if light.is_none()
+            && heavy.is_none()
+            && (heavy_budget.pops > heavy_budget.max_pops
+                || heavy_budget.evals > heavy_budget.max_evals)
+        {
+            heavy = compose_run(
+                store,
+                graph,
+                from,
+                to,
+                vc,
+                mode,
+                true,
+                &mut Budget {
+                    evals: 0,
+                    max_evals: 128,
+                    pops: 0,
+                    max_pops: 128,
+                },
+                false,
+            );
+        }
+        let result = match (light, heavy) {
+            (None, h) => h,
+            (l, None) => l,
+            (Some(l), Some(h)) => {
+                let lc = if mode == ComposeMode::Etc { l.fares.etc } else { l.fares.normal };
+                let hc = if mode == ComposeMode::Etc { h.fares.etc } else { h.fares.normal };
+                if hc.is_some() && (lc.is_none() || hc.unwrap() < lc.unwrap()) {
+                    Some(h)
+                } else {
+                    Some(l)
+                }
+            }
+        };
+        if result.is_some() {
+            return result;
+        }
+        if !allow_multi {
+            return None;
+        }
+        compose_run(
+            store,
+            graph,
+            from,
+            to,
+            vc,
+            mode,
+            true,
+            &mut Budget {
+                evals: 0,
+                max_evals: 128,
+                pops: 0,
+                max_pops: 128,
+            },
+            true,
+        )
+    };
+    let normal = run_mode(ComposeMode::Normal);
+    if normal.is_some() {
+        return normal;
+    }
+    run_mode(ComposeMode::Etc)
+}
+
+fn sum_nullable(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x + y),
+        _ => None,
+    }
+}
+
+#[derive(Clone)]
+struct Rec {
+    cost: f64,
+    normal: Option<f64>,
+    etc: Option<f64>,
+    midnight: Option<f64>,
+    holiday: Option<f64>,
+    dist: f64,
+    path: Vec<String>,
+    legs: Vec<CompLeg>,
+}
+
+fn compose_run(
+    store: &Store,
+    graph: Option<&Graph>,
+    from: &str,
+    to: &str,
+    vc: VehicleClass,
+    mode: ComposeMode,
+    allow_graph_legs: bool,
+    budget: &mut Budget,
+    multi_state: bool,
+) -> Option<CompResult> {
+    let fixed = store.meta.fixed.as_ref()?;
+    if fixed.portals.as_ref().map(|p| p.is_empty()).unwrap_or(true) && fixed.gateways.is_none() {
+        return None;
+    }
+    let region_of = &store.statics.region_of;
+
+    // FIX41 activePairNets
+    let mut active_pair_nets: IndexMap<String, PairNetwork> = IndexMap::new();
+    if let Some(pair_networks) = &fixed.pair_networks {
+        let mut portal_nodes: HashSet<&str> = HashSet::new();
+        if let Some(portals) = &fixed.portals {
+            for p in portals {
+                portal_nodes.insert(&p.a);
+                portal_nodes.insert(&p.b);
+            }
+        }
+        for (net, info) in pair_networks {
+            if info.nodes.iter().any(|n| portal_nodes.contains(n.as_str())) {
+                continue;
+            }
+            if !info.nodes.iter().any(|n| n == from) && !info.nodes.iter().any(|n| n == to) {
+                continue;
+            }
+            active_pair_nets.insert(net.clone(), info.clone());
+        }
+    }
+    let mut pair_nets_of: IndexMap<String, Vec<String>> = IndexMap::new();
+    for (net, info) in &active_pair_nets {
+        for node in &info.nodes {
+            pair_nets_of.entry(node.clone()).or_default().push(net.clone());
+        }
+    }
+    if fixed.pair_networks.is_some() && graph.is_some() {
+        for (net, info) in &store.statics.terminal_nets {
+            if active_pair_nets.contains_key(net) {
+                continue;
+            }
+            for node in &info.nodes {
+                let arr = pair_nets_of.entry(node.clone()).or_default();
+                if !arr.contains(&net) {
+                    arr.push(net.clone());
+                }
+            }
+        }
+    }
+    let region_from = region_of.get(from)?.clone();
+    let region_to = region_of.get(to)?.clone();
+    if region_from == region_to && region_from.starts_with("G:") {
+        return None;
+    }
+    if region_from == region_to && region_from.starts_with("P:") {
+        let kind_from = store
+            .meta
+            .node_by_id
+            .get(from)
+            .map(|&i| store.meta.nodes[i].kind.as_str());
+        let kind_to = store
+            .meta
+            .node_by_id
+            .get(to)
+            .map(|&i| store.meta.nodes[i].kind.as_str());
+        if kind_from == Some("ic") && kind_to == Some("ic") {
+            return None;
+        }
+    }
+
+    let portal_adj = &store.statics.portal_adj;
+
+    // リージョン間距離 BFS
+    let region_dist: HashMap<String, i64> = {
+        let mut radj: IndexMap<String, IndexSet<String>> = IndexMap::new();
+        for (a, peers) in portal_adj {
+            let ra = match region_of.get(a) {
+                Some(r) => r.clone(),
+                None => continue,
+            };
+            for b in peers {
+                let rb = match region_of.get(b) {
+                    Some(r) => r.clone(),
+                    None => continue,
+                };
+                if rb == ra {
+                    continue;
+                }
+                radj.entry(ra.clone()).or_default().insert(rb);
+            }
+        }
+        if !active_pair_nets.is_empty() {
+            for (net, info) in &active_pair_nets {
+                let pr = format!("P:{net}");
+                for node in &info.nodes {
+                    if let Some(rn) = region_of.get(node) {
+                        if rn != &pr {
+                            radj.entry(rn.clone()).or_default().insert(pr.clone());
+                            radj.entry(pr.clone()).or_default().insert(rn.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let mut dist: HashMap<String, i64> = HashMap::new();
+        dist.insert(region_to.clone(), 0);
+        let mut queue: Vec<String> = vec![region_to.clone()];
+        while !queue.is_empty() {
+            let r = queue.remove(0);
+            if let Some(neighbors) = radj.get(&r) {
+                for s in neighbors {
+                    if !dist.contains_key(s) {
+                        let d = dist.get(&r).copied().unwrap_or(0) + 1;
+                        dist.insert(s.clone(), d);
+                        queue.push(s.clone());
+                    }
+                }
+            }
+        }
+        dist
+    };
+
+    let mut vertices: IndexSet<String> = IndexSet::new();
+    vertices.insert(from.to_string());
+    vertices.insert(to.to_string());
+    for k in portal_adj.keys() {
+        vertices.insert(k.clone());
+    }
+    if let Some(g) = graph {
+        for info in active_pair_nets.values() {
+            for node in &info.nodes {
+                if g.adj.contains_key(node) {
+                    vertices.insert(node.clone());
+                }
+            }
+        }
+    }
+    if vertices.len() > 240 {
+        return None;
+    }
+    let mut mates: IndexMap<String, Vec<String>> = IndexMap::new();
+    for v in &vertices {
+        if let Some(r) = region_of.get(v) {
+            mates.entry(r.clone()).or_default().push(v.clone());
+        }
+    }
+    let mut pair_mates: IndexMap<String, Vec<String>> = IndexMap::new();
+    for v in &vertices {
+        if let Some(nets) = pair_nets_of.get(v) {
+            for net in nets {
+                pair_mates.entry(net.clone()).or_default().push(v.clone());
+            }
+        }
+    }
+
+    // leg 評価（メモ化）。budget は呼び出し側と共有。
+    struct LegEvaluator<'a> {
+        store: &'a Store,
+        graph: Option<&'a Graph>,
+        vc: VehicleClass,
+        allow_graph_legs: bool,
+        region_of: &'a IndexMap<String, String>,
+        pair_nets_of: &'a IndexMap<String, Vec<String>>,
+        portal_adj: &'a IndexMap<String, Vec<String>>,
+        cache: HashMap<String, Option<CompLeg>>,
+    }
+    impl<'a> LegEvaluator<'a> {
+        fn leg_between(&mut self, u: &str, v: &str, budget: &mut Budget) -> Option<CompLeg> {
+            let key = format!("{u}|{v}");
+            if let Some(hit) = self.cache.get(&key) {
+                return hit.clone();
+            }
+            let result = self.leg_between_inner(u, v, budget);
+            self.cache.insert(key, result.clone());
+            result
+        }
+        fn leg_between_inner(&mut self, u: &str, v: &str, budget: &mut Budget) -> Option<CompLeg> {
+            let store = self.store;
+            let fixed = store.meta.fixed.as_ref().unwrap();
+            if self
+                .portal_adj
+                .get(u)
+                .map(|peers| peers.iter().any(|p| p == v))
+                .unwrap_or(false)
+            {
+                return Some(CompLeg {
+                    leg: LegResult {
+                        fares: FareSet {
+                            normal: Some(0.0),
+                            etc: Some(0.0),
+                            midnight: Some(0.0),
+                            holiday: Some(0.0),
+                        },
+                        dist: 0.0,
+                        path: vec![v.to_string()],
+                        steps: Vec::new(),
+                    },
+                    from: u.to_string(),
+                    to: v.to_string(),
+                    flat_net: None,
+                    pair_net: None,
+                    portal: true,
+                });
+            }
+            let ru = self.region_of.get(u).cloned();
+            if ru.is_none() || ru.as_deref() != self.region_of.get(v).map(|s| s.as_str()) {
+                let nv = self.pair_nets_of.get(v);
+                let mut shared: Option<String> = None;
+                if let Some(nv) = nv {
+                    for net in self.pair_nets_of.get(u).map(|x| x.as_slice()).unwrap_or(&[]) {
+                        if nv.contains(net) {
+                            shared = Some(net.clone());
+                            break;
+                        }
+                    }
+                }
+                let shared = shared?;
+                let pair = store.pairs.get(u, v, self.vc)?;
+                if pair.n.is_none() && pair.e.is_none() {
+                    return None;
+                }
+                return Some(CompLeg {
+                    leg: LegResult {
+                        fares: FareSet {
+                            normal: pair.n,
+                            etc: pair.e,
+                            midnight: pair.m,
+                            holiday: pair.h,
+                        },
+                        dist: pair.d.unwrap_or(0.0),
+                        path: vec![u.to_string(), v.to_string()],
+                        steps: Vec::new(),
+                    },
+                    from: u.to_string(),
+                    to: v.to_string(),
+                    flat_net: None,
+                    pair_net: Some(shared),
+                    portal: false,
+                });
+            }
+            let ru = ru.unwrap();
+            if ru.starts_with("G:") {
+                if !self.allow_graph_legs {
+                    let leg = kv_only_leg(store, u, v, self.vc)?;
+                    return Some(CompLeg::new(leg, u, v));
+                }
+                budget.evals += 1;
+                if budget.evals > budget.max_evals {
+                    return None;
+                }
+                let leg = leg_fare(store, self.graph, u, v, self.vc, false, false)?;
+                return Some(CompLeg::new(leg, u, v));
+            }
+            if let Some(net) = ru.strip_prefix("F:") {
+                let fare = fixed.networks.get(net)?.fares[self.vc.idx()]?;
+                return Some(CompLeg {
+                    leg: LegResult {
+                        fares: FareSet {
+                            normal: Some(fare),
+                            etc: Some(fare),
+                            midnight: None,
+                            holiday: None,
+                        },
+                        dist: 0.0,
+                        path: vec![u.to_string(), v.to_string()],
+                        steps: Vec::new(),
+                    },
+                    from: u.to_string(),
+                    to: v.to_string(),
+                    flat_net: Some(net.to_string()),
+                    pair_net: None,
+                    portal: false,
+                });
+            }
+            let net = ru[2..].to_string();
+            let pair = store.pairs.get(u, v, self.vc)?;
+            if pair.n.is_none() && pair.e.is_none() {
+                return None;
+            }
+            Some(CompLeg {
+                leg: LegResult {
+                    fares: FareSet {
+                        normal: pair.n,
+                        etc: pair.e,
+                        midnight: pair.m,
+                        holiday: pair.h,
+                    },
+                    dist: pair.d.unwrap_or(0.0),
+                    path: vec![u.to_string(), v.to_string()],
+                    steps: Vec::new(),
+                },
+                from: u.to_string(),
+                to: v.to_string(),
+                flat_net: None,
+                pair_net: Some(net),
+                portal: false,
+            })
+        }
+    }
+    let mut evaluator = LegEvaluator {
+        store,
+        graph,
+        vc,
+        allow_graph_legs,
+        region_of,
+        pair_nets_of: &pair_nets_of,
+        portal_adj,
+        cache: HashMap::new(),
+    };
+
+    let leg_cost = |leg: &CompLeg| -> Option<f64> {
+        if mode == ComposeMode::Etc {
+            leg.leg.fares.etc
+        } else {
+            leg.leg.fares.normal
+        }
+    };
+
+    // mateList 構築（単一/複数保持で共通）
+    let build_mate_list = |unode: &str| -> Vec<String> {
+        let mut mate_list: Vec<String> = mates
+            .get(region_of.get(unode).map(|s| s.as_str()).unwrap_or(""))
+            .cloned()
+            .unwrap_or_default();
+        for net in pair_nets_of.get(unode).map(|v| v.as_slice()).unwrap_or(&[]) {
+            for v in pair_mates.get(net).map(|v| v.as_slice()).unwrap_or(&[]) {
+                if !mate_list.contains(v) {
+                    mate_list.push(v.clone());
+                }
+            }
+        }
+        if allow_graph_legs
+            && region_of
+                .get(unode)
+                .map(|r| r.starts_with("G:"))
+                .unwrap_or(false)
+        {
+            let du = region_dist
+                .get(region_of.get(unode).unwrap())
+                .copied()
+                .unwrap_or(i64::MAX);
+            mate_list.retain(|v| {
+                if v == to {
+                    return true;
+                }
+                for net in pair_nets_of.get(v).map(|x| x.as_slice()).unwrap_or(&[]) {
+                    if region_dist
+                        .get(&format!("P:{net}"))
+                        .copied()
+                        .unwrap_or(i64::MAX)
+                        < du
+                    {
+                        return true;
+                    }
+                }
+                portal_adj
+                    .get(v)
+                    .map(|peers| {
+                        peers.iter().any(|w| {
+                            if let Some(rw) = region_of.get(w) {
+                                if region_dist.get(rw).copied().unwrap_or(i64::MAX) < du {
+                                    return true;
+                                }
+                            }
+                            for net in pair_nets_of.get(w).map(|x| x.as_slice()).unwrap_or(&[]) {
+                                if region_dist
+                                    .get(&format!("P:{net}"))
+                                    .copied()
+                                    .unwrap_or(i64::MAX)
+                                    < du
+                                {
+                                    return true;
+                                }
+                            }
+                            false
+                        })
+                    })
+                    .unwrap_or(false)
+            });
+        }
+        mate_list
+    };
+
+    if multi_state {
+        #[derive(Clone)]
+        struct MRec {
+            rec: Rec,
+            node: String,
+            key: String,
+            seen: IndexSet<String>,
+        }
+        let chain_key = |node: &str, leg: Option<&CompLeg>| -> String {
+            if let Some(leg) = leg {
+                if let Some(net) = &leg.pair_net {
+                    return format!("{node}\u{1}{net}\u{1}{}", leg.from);
+                }
+                if leg.portal {
+                    return format!("{node}\u{1}portal\u{1}{}", leg.from);
+                }
+            }
+            node.to_string()
+        };
+        let from_region = region_of.get(from).cloned();
+        let home_net: Option<String> = from_region
+            .as_ref()
+            .filter(|r| r.starts_with("P:"))
+            .map(|r| r[2..].to_string());
+        let mut mbest: IndexMap<String, MRec> = IndexMap::new();
+        let start_key = chain_key(from, None);
+        let mut seen0 = IndexSet::new();
+        seen0.insert(from.to_string());
+        mbest.insert(
+            start_key.clone(),
+            MRec {
+                rec: Rec {
+                    cost: 0.0,
+                    normal: Some(0.0),
+                    etc: Some(0.0),
+                    midnight: Some(0.0),
+                    holiday: Some(0.0),
+                    dist: 0.0,
+                    path: vec![from.to_string()],
+                    legs: Vec::new(),
+                },
+                node: from.to_string(),
+                key: start_key,
+                seen: seen0,
+            },
+        );
+        let mut mdone: HashSet<String> = HashSet::new();
+        loop {
+            let mut u: Option<MRec> = None;
+            for rec in mbest.values() {
+                if !mdone.contains(&rec.key)
+                    && (u.is_none() || rec.rec.cost < u.as_ref().unwrap().rec.cost)
+                {
+                    u = Some(rec.clone());
+                }
+            }
+            let u = match u {
+                Some(u) => u,
+                None => break,
+            };
+            let mut bound = f64::INFINITY;
+            for rec in mbest.values() {
+                if rec.node == to && rec.rec.cost < bound {
+                    bound = rec.rec.cost;
+                }
+            }
+            if u.rec.cost >= bound {
+                break;
+            }
+            mdone.insert(u.key.clone());
+            if u.node == to {
+                break;
+            }
+            budget.pops += 1;
+            if budget.pops > budget.max_pops {
+                break;
+            }
+            let unode = u.node.clone();
+            let portal_peers: Vec<String> = portal_adj.get(&unode).cloned().unwrap_or_default();
+            let mate_list = build_mate_list(&unode);
+            let mut candidates: IndexSet<String> = IndexSet::new();
+            for v in portal_peers.iter().chain(mate_list.iter()) {
+                candidates.insert(v.clone());
+            }
+            candidates.shift_remove(&unode);
+            for v in candidates {
+                let leg = match evaluator.leg_between(&unode, &v, budget) {
+                    Some(l) => l,
+                    None => continue,
+                };
+                let last_leg = u.rec.legs.last();
+                if leg.pair_net.is_some()
+                    && last_leg.map(|l| l.pair_net.as_ref()) == Some(leg.pair_net.as_ref())
+                {
+                    let last = last_leg.unwrap();
+                    let from_dual = region_of.get(&last.from).map(|s| s.as_str())
+                        != Some(format!("P:{}", leg.pair_net.as_ref().unwrap()).as_str());
+                    if !from_dual {
+                        let direct = store.pairs.get(&last.from, &v, vc);
+                        if direct.is_none()
+                            || (direct.unwrap().n.is_none() && direct.unwrap().e.is_none())
+                        {
+                            continue;
+                        }
+                    }
+                }
+                if let Some(net) = &leg.pair_net {
+                    let mut seq: Vec<Option<String>> = vec![home_net.clone()];
+                    for l in &u.rec.legs {
+                        seq.push(l.pair_net.clone());
+                    }
+                    seq.push(Some(net.clone()));
+                    let mut ri = seq.len() as i64 - 1;
+                    while ri >= 0 && seq[ri as usize].as_deref() == Some(net.as_str()) {
+                        ri -= 1;
+                    }
+                    let mut reentry = false;
+                    while ri >= 0 {
+                        if seq[ri as usize].as_deref() == Some(net.as_str()) {
+                            reentry = true;
+                            break;
+                        }
+                        ri -= 1;
+                    }
+                    if reentry {
+                        continue;
+                    }
+                }
+                let lc = match leg_cost(&leg) {
+                    Some(c) => c,
+                    None => continue,
+                };
+                let cost = u.rec.cost + lc;
+                let key = chain_key(&v, Some(&leg));
+                if mdone.contains(&key) {
+                    continue;
+                }
+                if let Some(prev) = mbest.get(&key) {
+                    if prev.rec.cost <= cost {
+                        continue;
+                    }
+                }
+                let tail: Vec<String> = if leg.leg.path.first().map(|s| s.as_str()) == Some(unode.as_str()) {
+                    leg.leg.path[1..].to_vec()
+                } else {
+                    leg.leg.path.clone()
+                };
+                if tail.iter().any(|n| u.seen.contains(n)) {
+                    continue;
+                }
+                let mut seen = u.seen.clone();
+                for n in &tail {
+                    seen.insert(n.clone());
+                }
+                let mut path = u.rec.path.clone();
+                path.extend_from_slice(&tail);
+                let mut legs = u.rec.legs.clone();
+                legs.push(leg.clone());
+                mbest.insert(
+                    key.clone(),
+                    MRec {
+                        rec: Rec {
+                            cost,
+                            normal: sum_nullable(u.rec.normal, leg.leg.fares.normal),
+                            etc: sum_nullable(u.rec.etc, leg.leg.fares.etc),
+                            midnight: sum_nullable(u.rec.midnight, leg.leg.fares.midnight),
+                            holiday: sum_nullable(u.rec.holiday, leg.leg.fares.holiday),
+                            dist: u.rec.dist + leg.leg.dist,
+                            path,
+                            legs,
+                        },
+                        node: v.clone(),
+                        key,
+                        seen,
+                    },
+                );
+            }
+        }
+        let mut mrec: Option<&MRec> = None;
+        for rec in mbest.values() {
+            if rec.node == to && (mrec.is_none() || rec.rec.cost < mrec.unwrap().rec.cost) {
+                mrec = Some(rec);
+            }
+        }
+        let mrec = mrec?;
+        if mrec.rec.legs.is_empty() {
+            return None;
+        }
+        return Some(CompResult {
+            fares: FareSet {
+                normal: mrec.rec.normal,
+                etc: mrec.rec.etc,
+                midnight: mrec.rec.midnight,
+                holiday: mrec.rec.holiday,
+            },
+            dist: js_round(mrec.rec.dist * 10.0) / 10.0,
+            path: mrec.rec.path.clone(),
+            legs: mrec.rec.legs.clone(),
+        });
+    }
+
+    let mut best: IndexMap<String, Rec> = IndexMap::new();
+    best.insert(
+        from.to_string(),
+        Rec {
+            cost: 0.0,
+            normal: Some(0.0),
+            etc: Some(0.0),
+            midnight: Some(0.0),
+            holiday: Some(0.0),
+            dist: 0.0,
+            path: vec![from.to_string()],
+            legs: Vec::new(),
+        },
+    );
+    let mut done: HashSet<String> = HashSet::new();
+    loop {
+        let mut u: Option<String> = None;
+        let mut u_cost = f64::INFINITY;
+        for (node, rec) in &best {
+            if !done.contains(node) && rec.cost < u_cost {
+                u = Some(node.clone());
+                u_cost = rec.cost;
+            }
+        }
+        let u = match u {
+            Some(u) => u,
+            None => break,
+        };
+        if let Some(bound) = best.get(to) {
+            if u_cost >= bound.cost {
+                break;
+            }
+        }
+        done.insert(u.clone());
+        if u == to {
+            break;
+        }
+        budget.pops += 1;
+        if budget.pops > budget.max_pops {
+            break;
+        }
+        let rec = best.get(&u).unwrap().clone();
+        let portal_peers: Vec<String> = portal_adj.get(&u).cloned().unwrap_or_default();
+        let mate_list = build_mate_list(&u);
+        let mut candidates: IndexSet<String> = IndexSet::new();
+        for v in portal_peers.iter().chain(mate_list.iter()) {
+            candidates.insert(v.clone());
+        }
+        candidates.shift_remove(&u);
+        for v in candidates {
+            if done.contains(&v) {
+                continue;
+            }
+            let leg = match evaluator.leg_between(&u, &v, budget) {
+                Some(l) => l,
+                None => continue,
+            };
+            let last_leg = rec.legs.last();
+            if leg.pair_net.is_some()
+                && last_leg.map(|l| l.pair_net.as_ref()) == Some(leg.pair_net.as_ref())
+            {
+                let last = last_leg.unwrap();
+                let from_dual = region_of.get(&last.from).map(|s| s.as_str())
+                    != Some(format!("P:{}", leg.pair_net.as_ref().unwrap()).as_str());
+                if !from_dual {
+                    let direct = store.pairs.get(&last.from, &v, vc);
+                    if direct.is_none()
+                        || (direct.unwrap().n.is_none() && direct.unwrap().e.is_none())
+                    {
+                        continue;
+                    }
+                }
+            }
+            let lc = match leg_cost(&leg) {
+                Some(c) => c,
+                None => continue,
+            };
+            let cost = rec.cost + lc;
+            if let Some(prev) = best.get(&v) {
+                if prev.cost <= cost {
+                    continue;
+                }
+            }
+            let tail: Vec<String> = if leg.leg.path.first().map(|s| s.as_str()) == Some(u.as_str()) {
+                leg.leg.path[1..].to_vec()
+            } else {
+                leg.leg.path.clone()
+            };
+            let mut path = rec.path.clone();
+            path.extend_from_slice(&tail);
+            let mut legs = rec.legs.clone();
+            legs.push(leg.clone());
+            best.insert(
+                v.clone(),
+                Rec {
+                    cost,
+                    normal: sum_nullable(rec.normal, leg.leg.fares.normal),
+                    etc: sum_nullable(rec.etc, leg.leg.fares.etc),
+                    midnight: sum_nullable(rec.midnight, leg.leg.fares.midnight),
+                    holiday: sum_nullable(rec.holiday, leg.leg.fares.holiday),
+                    dist: rec.dist + leg.leg.dist,
+                    path,
+                    legs,
+                },
+            );
+        }
+    }
+    let rec = best.get(to)?;
+    if rec.legs.is_empty() {
+        return None;
+    }
+    Some(CompResult {
+        fares: FareSet {
+            normal: rec.normal,
+            etc: rec.etc,
+            midnight: rec.midnight,
+            holiday: rec.holiday,
+        },
+        dist: js_round(rec.dist * 10.0) / 10.0,
+        path: rec.path.clone(),
+        legs: rec.legs.clone(),
+    })
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ChainKind {
+    Kv,
+    Portal,
+    Flat,
+    Graph,
+}
+
+fn compose_kv_chain(
+    store: &Store,
+    graph: Option<&Graph>,
+    from: &str,
+    to: &str,
+    vc: VehicleClass,
+) -> Option<CompResult> {
+    let fixed = store.meta.fixed.as_ref();
+    if graph.is_none() && fixed.is_none() {
+        return None;
+    }
+    let region_of = &store.statics.region_of;
+    let region_from = region_of.get(from).cloned();
+    let region_to = region_of.get(to).cloned();
+    if let (Some(rf), Some(rt)) = (&region_from, &region_to) {
+        if rf == rt && rf.starts_with("P:") {
+            let kind_from = store
+                .meta
+                .node_by_id
+                .get(from)
+                .map(|&i| store.meta.nodes[i].kind.as_str());
+            let kind_to = store
+                .meta
+                .node_by_id
+                .get(to)
+                .map(|&i| store.meta.nodes[i].kind.as_str());
+            if kind_from == Some("ic") && kind_to == Some("ic") {
+                return None;
+            }
+        }
+    }
+
+    // ペアネット多重所属
+    let mut pair_nets_of: IndexMap<String, Vec<String>> = IndexMap::new();
+    let mut included_nets: Vec<String> = Vec::new();
+    if let Some(fixed) = fixed {
+        if let Some(pair_networks) = &fixed.pair_networks {
+            let mut portal_nodes: HashSet<&str> = HashSet::new();
+            if let Some(portals) = &fixed.portals {
+                for p in portals {
+                    portal_nodes.insert(&p.a);
+                    portal_nodes.insert(&p.b);
+                }
+            }
+            let add_membership = |pair_nets_of: &mut IndexMap<String, Vec<String>>,
+                                      net: &str,
+                                      nodes: &[String]| {
+                for node in nodes {
+                    let arr = pair_nets_of.entry(node.clone()).or_default();
+                    if !arr.iter().any(|n| n == net) {
+                        arr.push(net.to_string());
+                    }
+                }
+            };
+            for (net, info) in pair_networks {
+                if info.nodes.iter().any(|n| portal_nodes.contains(n.as_str())) {
+                    continue;
+                }
+                if !info.nodes.iter().any(|n| n == from) && !info.nodes.iter().any(|n| n == to) {
+                    continue;
+                }
+                included_nets.push(net.clone());
+                add_membership(&mut pair_nets_of, net, &info.nodes);
+            }
+            if graph.is_some() {
+                for (net, info) in &store.statics.terminal_nets {
+                    add_membership(&mut pair_nets_of, net, &info.nodes);
+                }
+            }
+        }
+    }
+    let shared_pair_net = |u: &str, v: &str| -> Option<String> {
+        let nv = pair_nets_of.get(v)?;
+        for net in pair_nets_of.get(u).map(|x| x.as_slice()).unwrap_or(&[]) {
+            if nv.contains(net) {
+                return Some(net.clone());
+            }
+        }
+        None
+    };
+
+    let portal_adj = &store.statics.portal_adj;
+    let flat_members = &store.statics.flat_members;
+
+    let pair_net_of_kv = |a: &str, b: &str| -> Option<String> {
+        let ra = region_of.get(a);
+        if ra.is_some() && ra == region_of.get(b) {
+            let ra = ra.unwrap();
+            return if ra.starts_with("P:") {
+                Some(ra[2..].to_string())
+            } else {
+                None
+            };
+        }
+        shared_pair_net(a, b)
+    };
+
+    // runModeImpl はクロージャで書くと借用が複雑なため、内部関数として展開する。
+    // ここでは mode × bPrimeAware の4通りを順に試す。
+    for mode in [ComposeMode::Normal, ComposeMode::Etc] {
+        for b_prime_aware in [false, true] {
+            if let Some(result) = kv_chain_run(
+                store,
+                graph,
+                from,
+                to,
+                vc,
+                mode,
+                b_prime_aware,
+                region_of,
+                portal_adj,
+                flat_members,
+                &pair_net_of_kv,
+                &included_nets.join("\u{1}"),
+            ) {
+                return Some(result);
+            }
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn kv_chain_run(
+    store: &Store,
+    graph: Option<&Graph>,
+    from: &str,
+    to: &str,
+    vc: VehicleClass,
+    mode: ComposeMode,
+    b_prime_aware: bool,
+    region_of: &IndexMap<String, String>,
+    portal_adj: &IndexMap<String, Vec<String>>,
+    flat_members: &IndexMap<String, Vec<String>>,
+    pair_net_of_kv: &dyn Fn(&str, &str) -> Option<String>,
+    extra_key: &str,
+) -> Option<CompResult> {
+    // 探索木は (from, vc, mode, b_prime, pair_nets_of の構成) のみで決まる。
+    // TS は宛先ごとに探索し直すが、宛先が最初に pop される時点の prev 木は
+    // 全探索の prev 木と一致する（pop 済み状態の dist/prev は後から改善しない）。
+    // 中断条件（MAX_POPS/MAX_RELAX）も宛先非依存に再現する。答え不変の共有。
+    let tree = kv_tree_cached(
+        store,
+        graph,
+        from,
+        vc,
+        mode,
+        b_prime_aware,
+        region_of,
+        portal_adj,
+        flat_members,
+        pair_net_of_kv,
+        extra_key,
+    );
+    let final_key = tree.first_pop.get(to)?.clone();
+    kv_price_path(
+        store, graph, from, to, vc, mode, region_of, pair_net_of_kv, &tree, final_key,
+    )
+}
+
+struct KvTree {
+    prev: HashMap<String, (String, ChainKind)>,
+    node_of: HashMap<String, String>,
+    start_key: String,
+    first_pop: HashMap<String, String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn kv_tree_cached(
+    store: &Store,
+    graph: Option<&Graph>,
+    from: &str,
+    vc: VehicleClass,
+    mode: ComposeMode,
+    b_prime_aware: bool,
+    region_of: &IndexMap<String, String>,
+    portal_adj: &IndexMap<String, Vec<String>>,
+    flat_members: &IndexMap<String, Vec<String>>,
+    pair_net_of_kv: &dyn Fn(&str, &str) -> Option<String>,
+    extra_key: &str,
+) -> std::rc::Rc<KvTree> {
+    use std::cell::RefCell;
+    thread_local! {
+        static KV_CACHE: RefCell<HashMap<(String, u8, u8, bool, String), std::rc::Rc<KvTree>>> =
+            RefCell::new(HashMap::new());
+    }
+    let key = (
+        from.to_string(),
+        vc as u8,
+        mode as u8,
+        b_prime_aware,
+        extra_key.to_string(),
+    );
+    if let Some(hit) = KV_CACHE.with(|c| c.borrow().get(&key).cloned()) {
+        return hit;
+    }
+    let tree = std::rc::Rc::new(kv_explore(
+        store,
+        graph,
+        from,
+        vc,
+        mode,
+        b_prime_aware,
+        region_of,
+        portal_adj,
+        flat_members,
+        pair_net_of_kv,
+    ));
+    KV_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.insert(key, tree.clone());
+    });
+    tree
+}
+
+#[allow(clippy::too_many_arguments)]
+fn kv_explore(
+    store: &Store,
+    graph: Option<&Graph>,
+    from: &str,
+    vc: VehicleClass,
+    mode: ComposeMode,
+    b_prime_aware: bool,
+    region_of: &IndexMap<String, String>,
+    portal_adj: &IndexMap<String, Vec<String>>,
+    flat_members: &IndexMap<String, Vec<String>>,
+    pair_net_of_kv: &dyn Fn(&str, &str) -> Option<String>,
+) -> KvTree {
+    let fixed = store.meta.fixed.as_ref();
+    let net_node_sets = &store.statics.net_node_sets;
+    let effective_node = |x: &str, net: &str| -> Option<String> {
+        store.statics.effective_node(x, net)
+    };
+
+    let format_state = |net: Option<&str>, start: &str, used: &IndexSet<String>| -> String {
+        let chain = match net {
+            None => String::new(),
+            Some(n) => format!("{n}\u{1}{start}"),
+        };
+        let mut used_sorted: Vec<&String> = used.iter().collect();
+        used_sorted.sort();
+        let used_csv = used_sorted
+            .iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        if chain.is_empty() && used_csv.is_empty() {
+            String::new()
+        } else {
+            format!("{chain}\u{2}{used_csv}")
+        }
+    };
+    let parse_state = |st: &str| -> ChainStatePub {
+        let (chain_part, used_part) = match st.find('\u{2}') {
+            Some(sep) => (&st[..sep], &st[sep + 1..]),
+            None => (st, ""),
+        };
+        let used: IndexSet<String> = if used_part.is_empty() {
+            IndexSet::new()
+        } else {
+            used_part.split(',').map(|s| s.to_string()).collect()
+        };
+        if chain_part.is_empty() {
+            return ChainStatePub {
+                net: None,
+                start: String::new(),
+                used,
+            };
+        }
+        let sep = chain_part.find('\u{1}').unwrap();
+        ChainStatePub {
+            net: Some(chain_part[..sep].to_string()),
+            start: chain_part[sep + 1..].to_string(),
+            used,
+        }
+    };
+
+    const MAX_POPS: i64 = 8000;
+    const MAX_RELAX: i64 = 1_500_000;
+    let key_of = |node: &str, chain: &str| -> String {
+        if b_prime_aware {
+            format!("{node}\u{1}{chain}")
+        } else {
+            node.to_string()
+        }
+    };
+    let start_state: String = if !b_prime_aware {
+        String::new()
+    } else {
+        match region_of.get(from) {
+            Some(rf) if rf.starts_with("P:") => {
+                format_state(Some(&rf[2..]), from, &IndexSet::new())
+            }
+            _ => String::new(),
+        }
+    };
+    let start_key = key_of(from, &start_state);
+    let mut dist: HashMap<String, f64> = HashMap::new();
+    let mut prev: HashMap<String, (String, ChainKind)> = HashMap::new();
+    let mut node_of: HashMap<String, String> = HashMap::new();
+    let mut chain_of: HashMap<String, String> = HashMap::new();
+    node_of.insert(start_key.clone(), from.to_string());
+    chain_of.insert(start_key.clone(), start_state);
+    dist.insert(start_key.clone(), 0.0);
+    let mut heap: Vec<(f64, String)> = Vec::new();
+    let heap_push = |heap: &mut Vec<(f64, String)>, d: f64, v: String| {
+        heap.push((d, v));
+        let mut i = heap.len() - 1;
+        while i > 0 {
+            let p = (i - 1) >> 1;
+            if heap[p].0 <= heap[i].0 {
+                break;
+            }
+            heap.swap(p, i);
+            i = p;
+        }
+    };
+    heap_push(&mut heap, 0.0, start_key.clone());
+    let mut pops: i64 = 0;
+    let mut relaxations: i64 = 0;
+    let mut first_pop: HashMap<String, String> = HashMap::new();
+
+    while !heap.is_empty() {
+        // heapPop（TS と同一アルゴリズム）
+        let top = heap[0].clone();
+        let last = heap.pop().unwrap();
+        if !heap.is_empty() {
+            heap[0] = last;
+            let mut i = 0usize;
+            loop {
+                let l = 2 * i + 1;
+                let r = l + 1;
+                let mut s = i;
+                if l < heap.len() && heap[l].0 < heap[s].0 {
+                    s = l;
+                }
+                if r < heap.len() && heap[r].0 < heap[s].0 {
+                    s = r;
+                }
+                if s == i {
+                    break;
+                }
+                heap.swap(s, i);
+                i = s;
+            }
+        }
+        let (d, k) = top;
+        if d > *dist.get(&k).unwrap_or(&f64::INFINITY) {
+            continue;
+        }
+        let u = node_of.get(&k).unwrap().clone();
+        // TS は u==to で break してから pops を数える。宛先がこの pop なら成功、
+        // そうでなければ pops>MAX_POPS で中断。first_pop に記録してから判定する。
+        first_pop.entry(u.clone()).or_insert_with(|| k.clone());
+        pops += 1;
+        if pops > MAX_POPS {
+            break;
+        }
+        let u_chain = chain_of.get(&k).cloned().unwrap_or_default();
+        let u_prev_node: Option<String> = if b_prime_aware {
+            prev.get(&k).and_then(|(pk, _)| node_of.get(pk).cloned())
+        } else {
+            None
+        };
+
+        // relax 候補を集めてから適用（借用回避。適用順は TS と同一）
+        let mut relax_list: Vec<(String, f64, ChainKind, String)> = Vec::new();
+        // ポータル
+        if let Some(peers) = portal_adj.get(&u) {
+            for v in peers {
+                let chain = if b_prime_aware {
+                    hop_state(
+                        &u_chain,
+                        &u,
+                        v,
+                        &parse_state,
+                        &format_state,
+                        &effective_node,
+                    )
+                } else {
+                    String::new()
+                };
+                relax_list.push((v.clone(), 0.0, ChainKind::Portal, chain));
+            }
+        }
+        // 定額ネットワーク内
+        if let Some(fixed) = fixed {
+            if let Some(net_u) = fixed.node_network.get(&u) {
+                if let Some(fare) = fixed
+                    .networks
+                    .get(net_u)
+                    .and_then(|n| n.fares[vc.idx()])
+                {
+                    if let Some(members) = flat_members.get(net_u) {
+                        for v in members {
+                            if v != &u {
+                                let chain = if b_prime_aware {
+                                    flat_state(&u_chain, &parse_state, &format_state)
+                                } else {
+                                    String::new()
+                                };
+                                relax_list.push((v.clone(), fare, ChainKind::Flat, chain));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // グラフ辺
+        if let Some(g) = graph {
+            if let Some(entries) = g.adj.get(&u) {
+                for e in entries {
+                    let chain = if b_prime_aware {
+                        hop_state(
+                            &u_chain,
+                            &u,
+                            &e.to,
+                            &parse_state,
+                            &format_state,
+                            &effective_node,
+                            )
+                    } else {
+                        String::new()
+                    };
+                    relax_list.push((
+                        e.to.clone(),
+                        proxy_edge_weight(&e, vc),
+                        ChainKind::Graph,
+                        chain,
+                    ));
+                }
+            }
+        }
+        // KV 公表ペア
+        if let Some(outs) = store.pairs.outs_of(&u) {
+            for (v, classes) in outs {
+                let entry = match classes[vc.idx()] {
+                    Some(e) => e,
+                    None => continue,
+                };
+                if entry.n.is_none() && entry.e.is_none() {
+                    continue;
+                }
+                let c = if mode == ComposeMode::Etc { entry.e } else { entry.n };
+                let c = match c {
+                    Some(c) => c,
+                    None => continue,
+                };
+                if !b_prime_aware {
+                    let chain = match pair_net_of_kv(&u, &v) {
+                        Some(pnet) => format!("{pnet}\u{1}{u}"),
+                        None => String::new(),
+                    };
+                    relax_list.push((v.clone(), c, ChainKind::Kv, chain));
+                    continue;
+                }
+                let next_state = kv_state_next(
+                    store,
+                    vc,
+                    &u_chain,
+                    &u,
+                    &v,
+                    region_of,
+                    net_node_sets,
+                    &parse_state,
+                    &format_state,
+                    &effective_node,
+                    pair_net_of_kv,
+                );
+                if let Some(next_state) = next_state {
+                    relax_list.push((v.clone(), c, ChainKind::Kv, next_state));
+                }
+            }
+        }
+
+        for (v, w, kind, chain) in relax_list {
+            if let Some(prev_node) = &u_prev_node {
+                if &v == prev_node {
+                    continue;
+                }
+            }
+            relaxations += 1;
+            let nd = d + w;
+            let vk = key_of(&v, &chain);
+            if nd < *dist.get(&vk).unwrap_or(&f64::INFINITY) - 1e-9 {
+                dist.insert(vk.clone(), nd);
+                prev.insert(vk.clone(), (k.clone(), kind));
+                node_of.insert(vk.clone(), v);
+                chain_of.insert(vk.clone(), chain);
+                heap_push(&mut heap, nd, vk);
+            }
+        }
+        if relaxations > MAX_RELAX {
+            break;
+        }
+    }
+    stats::add_count(4, pops as u64);
+    stats::add_count(5, relaxations as u64);
+    KvTree {
+        prev,
+        node_of,
+        start_key,
+        first_pop,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn kv_price_path(
+    store: &Store,
+    graph: Option<&Graph>,
+    from: &str,
+    to: &str,
+    vc: VehicleClass,
+    mode: ComposeMode,
+    region_of: &IndexMap<String, String>,
+    pair_net_of_kv: &dyn Fn(&str, &str) -> Option<String>,
+    tree: &KvTree,
+    final_key: String,
+) -> Option<CompResult> {
+    let fixed = store.meta.fixed.as_ref();
+    let prev = &tree.prev;
+    let node_of = &tree.node_of;
+    let start_key = &tree.start_key;
+    let _ = to;
+
+    // ノード列の復元
+    let mut nodes_path: Vec<String> = Vec::new();
+    let mut kinds: Vec<ChainKind> = Vec::new();
+    {
+        let mut cur = final_key;
+        while cur != *start_key {
+            let (p, kind) = prev.get(&cur)?.clone();
+            nodes_path.push(node_of.get(&cur).unwrap().clone());
+            kinds.push(kind);
+            cur = p;
+        }
+        nodes_path.push(from.to_string());
+        nodes_path.reverse();
+        kinds.reverse();
+    }
+
+    // leg 列への圧縮と価格付け
+    let mut legs: Vec<CompLeg> = Vec::new();
+    let mut i = 0usize;
+    while i < kinds.len() {
+        let a = nodes_path[i].clone();
+        let kind = kinds[i];
+        match kind {
+            ChainKind::Graph => {
+                let mut j = i;
+                while j + 1 < kinds.len() && kinds[j + 1] == ChainKind::Graph {
+                    j += 1;
+                }
+                let b = nodes_path[j + 1].clone();
+                let g = graph?;
+                let leg = leg_fare(store, Some(g), &a, &b, vc, false, false)?;
+                if mode == ComposeMode::Etc {
+                    if leg.fares.etc.is_none() {
+                        return None;
+                    }
+                } else if leg.fares.normal.is_none() {
+                    return None;
+                }
+                if !push_leg_kv_chain(store, vc, region_of, &mut legs, CompLeg::new(leg, &a, &b)) {
+                    return None;
+                }
+                i = j + 1;
+            }
+            ChainKind::Kv => {
+                let b = nodes_path[i + 1].clone();
+                let pair = store.pairs.get(&a, &b, vc)?;
+                if pair.n.is_none() && pair.e.is_none() {
+                    return None;
+                }
+                let pair_net = pair_net_of_kv(&a, &b);
+                let leg = CompLeg {
+                    leg: LegResult {
+                        fares: FareSet {
+                            normal: pair.n,
+                            etc: pair.e,
+                            midnight: pair.m,
+                            holiday: pair.h,
+                        },
+                        dist: pair.d.unwrap_or(0.0),
+                        path: vec![a.clone(), b.clone()],
+                        steps: Vec::new(),
+                    },
+                    from: a.clone(),
+                    to: b.clone(),
+                    flat_net: None,
+                    pair_net,
+                    portal: false,
+                };
+                if !push_leg_kv_chain(store, vc, region_of, &mut legs, leg) {
+                    return None;
+                }
+                i += 1;
+            }
+            ChainKind::Portal => {
+                let b = nodes_path[i + 1].clone();
+                legs.push(CompLeg {
+                    leg: LegResult {
+                        fares: FareSet {
+                            normal: Some(0.0),
+                            etc: Some(0.0),
+                            midnight: Some(0.0),
+                            holiday: Some(0.0),
+                        },
+                        dist: 0.0,
+                        path: vec![b.clone()],
+                        steps: Vec::new(),
+                    },
+                    from: a,
+                    to: b,
+                    flat_net: None,
+                    pair_net: None,
+                    portal: true,
+                });
+                i += 1;
+            }
+            ChainKind::Flat => {
+                let fixed = fixed?;
+                let net = fixed.node_network.get(&a)?.clone();
+                let fare = fixed.networks.get(&net)?.fares[vc.idx()]?;
+                let mut j = i;
+                while j + 1 < kinds.len() && kinds[j + 1] == ChainKind::Flat {
+                    j += 1;
+                }
+                let leg = CompLeg {
+                    leg: LegResult {
+                        fares: FareSet {
+                            normal: Some(fare),
+                            etc: Some(fare),
+                            midnight: None,
+                            holiday: None,
+                        },
+                        dist: 0.0,
+                        path: nodes_path[i..j + 2].to_vec(),
+                        steps: Vec::new(),
+                    },
+                    from: a.clone(),
+                    to: nodes_path[j + 1].clone(),
+                    flat_net: Some(net),
+                    pair_net: None,
+                    portal: false,
+                };
+                if !push_leg_kv_chain(store, vc, region_of, &mut legs, leg) {
+                    return None;
+                }
+                i = j + 1;
+            }
+        }
+    }
+    if legs.is_empty() {
+        return None;
+    }
+    let mut normal = Some(0.0);
+    let mut etc = Some(0.0);
+    let mut midnight = Some(0.0);
+    let mut holiday = Some(0.0);
+    let mut dist_sum = 0.0;
+    let mut path: Vec<String> = vec![from.to_string()];
+    for leg in &legs {
+        normal = sum_nullable(normal, leg.leg.fares.normal);
+        etc = sum_nullable(etc, leg.leg.fares.etc);
+        midnight = sum_nullable(midnight, leg.leg.fares.midnight);
+        holiday = sum_nullable(holiday, leg.leg.fares.holiday);
+        dist_sum += leg.leg.dist;
+        let tail: &[String] = if leg.leg.path.first().map(|s| s.as_str()) == Some(leg.from.as_str()) {
+            &leg.leg.path[1..]
+        } else {
+            &leg.leg.path
+        };
+        path.extend_from_slice(tail);
+    }
+    Some(CompResult {
+        fares: FareSet {
+            normal,
+            etc,
+            midnight,
+            holiday,
+        },
+        dist: js_round(dist_sum * 10.0) / 10.0,
+        path,
+        legs,
+    })
+}
+
+fn push_leg_kv_chain(
+    store: &Store,
+    vc: VehicleClass,
+    region_of: &IndexMap<String, String>,
+    legs: &mut Vec<CompLeg>,
+    leg: CompLeg,
+) -> bool {
+    if let Some(net) = &leg.pair_net {
+        if let Some(last) = legs.last() {
+            if last.pair_net.as_ref() == Some(net) {
+                let from_dual =
+                    region_of.get(&last.from).map(|s| s.as_str()) != Some(format!("P:{net}").as_str());
+                if !from_dual {
+                    let direct = store.pairs.get(&last.from, &leg.to, vc);
+                    if direct.is_none()
+                        || (direct.unwrap().n.is_none() && direct.unwrap().e.is_none())
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    legs.push(leg);
+    true
+}
+
+type ParseStateFn<'a> = &'a dyn Fn(&str) -> ChainStatePub;
+type FormatStateFn<'a> = &'a dyn Fn(Option<&str>, &str, &IndexSet<String>) -> String;
+type EffectiveNodeFn<'a> = &'a dyn Fn(&str, &str) -> Option<String>;
+
+pub struct ChainStatePub {
+    net: Option<String>,
+    start: String,
+    used: IndexSet<String>,
+}
+
+fn hop_state(
+    st: &str,
+    u: &str,
+    v: &str,
+    parse_state: ParseStateFn,
+    format_state: FormatStateFn,
+    effective_node: EffectiveNodeFn,
+) -> String {
+    let c = parse_state(st);
+    let net = match &c.net {
+        None => return st.to_string(),
+        Some(n) => n.clone(),
+    };
+    let eu = effective_node(u, &net);
+    let ev = effective_node(v, &net);
+    if eu.is_some() && eu == ev {
+        return st.to_string();
+    }
+    let mut used = c.used.clone();
+    used.insert(net);
+    format_state(None, "", &used)
+}
+
+fn flat_state(
+    st: &str,
+    parse_state: ParseStateFn,
+    format_state: FormatStateFn,
+) -> String {
+    let c = parse_state(st);
+    match &c.net {
+        None => st.to_string(),
+        Some(net) => {
+            let mut used = c.used.clone();
+            used.insert(net.clone());
+            format_state(None, "", &used)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn kv_state_next(
+    store: &Store,
+    vc: VehicleClass,
+    st: &str,
+    u: &str,
+    v: &str,
+    region_of: &IndexMap<String, String>,
+    net_node_sets: &IndexMap<String, HashSet<String>>,
+    parse_state: ParseStateFn,
+    format_state: FormatStateFn,
+    effective_node: EffectiveNodeFn,
+    pair_net_of_kv: &dyn Fn(&str, &str) -> Option<String>,
+) -> Option<String> {
+    let c = parse_state(st);
+    let mut used = c.used.clone();
+    if let Some(net) = &c.net {
+        let eu = effective_node(u, net);
+        let ev = effective_node(v, net);
+        if let (Some(_eu), Some(ev)) = (eu, ev) {
+            if region_of.get(&c.start).map(|s| s.as_str()) == Some(format!("P:{net}").as_str()) {
+                let direct_entry = store
+                    .pairs
+                    .outs_of(&c.start)
+                    .and_then(|outs| outs.iter().find(|(to, _)| to == &ev))
+                    .and_then(|(_, classes)| classes[vc.idx()]);
+                match direct_entry {
+                    None => return None,
+                    Some(e) if e.n.is_none() && e.e.is_none() => return None,
+                    _ => {}
+                }
+            }
+            return Some(st.to_string());
+        }
+        used.insert(net.clone());
+    }
+    let mut net = pair_net_of_kv(u, v);
+    if net.is_none() {
+        for cand in net_node_sets.keys() {
+            if effective_node(u, cand).is_some()
+                && effective_node(v, cand).is_some()
+            {
+                net = Some(cand.clone());
+                break;
+            }
+        }
+    }
+    let net = match net {
+        None => return Some(format_state(None, "", &used)),
+        Some(n) => n,
+    };
+    if used.contains(&net) {
+        return None;
+    }
+    match effective_node(u, &net) {
+        None => Some(format_state(None, "", &used)),
+        Some(s0) => Some(format_state(Some(&net), &s0, &used)),
+    }
+}
+
+fn comp_to_body(store: &Store, graph: Option<&Graph>, comp: CompResult, vc: VehicleClass) -> FareBody {
+    let basis_normal = comp.fares.normal.is_some();
+    let fixed = store.meta.fixed.as_ref();
+    let mut breakdown: Vec<BreakdownRow> = Vec::new();
+    for leg in &comp.legs {
+        if leg.portal {
+            continue;
+        }
+        let share = if basis_normal {
+            leg.leg.fares.normal
+        } else {
+            leg.leg.fares.etc
+        };
+        let share = match share {
+            Some(s) => s,
+            None => continue,
+        };
+        if let Some(flat_net) = &leg.flat_net {
+            breakdown.push(BreakdownRow {
+                route_id: flat_net.clone(),
+                route_name: fixed
+                    .and_then(|f| f.networks.get(flat_net))
+                    .map(|n| n.name.clone())
+                    .unwrap_or_else(|| flat_net.clone()),
+                company_id: store
+                    .meta
+                    .node_by_id
+                    .get(&leg.from)
+                    .map(|&i| store.meta.nodes[i].company.clone())
+                    .unwrap_or_default(),
+                km: 0.0,
+                fare_share: share,
+            });
+        } else if let Some(pair_net) = &leg.pair_net {
+            breakdown.push(BreakdownRow {
+                route_id: pair_net.clone(),
+                route_name: fixed
+                    .and_then(|f| f.pair_networks.as_ref())
+                    .and_then(|pn| pn.get(pair_net))
+                    .map(|n| n.name.clone())
+                    .unwrap_or_else(|| pair_net.clone()),
+                company_id: store
+                    .meta
+                    .node_by_id
+                    .get(&leg.from)
+                    .map(|&i| store.meta.nodes[i].company.clone())
+                    .unwrap_or_default(),
+                km: leg.leg.dist,
+                fare_share: share,
+            });
+        } else if !leg.leg.steps.is_empty() {
+            breakdown.extend(build_breakdown(store, &leg.leg.steps, share, vc));
+        } else if share > 0.0 {
+            let (_, route, company) = node_ref(store, graph, &leg.to);
+            breakdown.push(BreakdownRow {
+                route_id: route.clone(),
+                route_name: route,
+                company_id: company,
+                km: leg.leg.dist,
+                fare_share: share,
+            });
+        }
+    }
+    FareBody {
+        source: "computed",
+        distance_km: Some(comp.dist),
+        fares: comp.fares,
+        breakdown,
+        passed: comp
+            .path
+            .iter()
+            .map(|id| (id.clone(), node_name(store, graph, id)))
+            .collect(),
+    }
+}
+
+pub mod stats {
+    use std::cell::RefCell;
+    thread_local! {
+        pub static STAGES: RefCell<[u128; 8]> = const { RefCell::new([0; 8]) };
+        pub static COUNTS: RefCell<[u64; 8]> = const { RefCell::new([0; 8]) };
+    }
+    pub fn add_count(stage: usize, n: u64) {
+        COUNTS.with(|c| c.borrow_mut()[stage] += n);
+    }
+    pub fn add(stage: usize, ns: u128) {
+        STAGES.with(|s| s.borrow_mut()[stage] += ns);
+        COUNTS.with(|c| c.borrow_mut()[stage] += 1);
+    }
+    pub fn report() -> String {
+        let names = ["leg_direct","compose","kv_chain","compose_multi","kv_pops","kv_relax","candidate_paths","composed_route_fare"];
+        let mut out = String::new();
+        STAGES.with(|s| {
+            COUNTS.with(|c| {
+                for i in 0..8 {
+                    out.push_str(&format!("{}: {:.2}s x{}  ", names[i], s.borrow()[i] as f64/1e9, c.borrow()[i]));
+                }
+            })
+        });
+        out
+    }
+}
+
+fn get_fare_inner(store: &Store, graph: Option<&Graph>, from: &str, to: &str, vc: VehicleClass) -> FareResult {
+    let known_from = store.meta.node_by_id.contains_key(from)
+        || graph.map(|g| g.node_meta.contains_key(from)).unwrap_or(false);
+    let known_to = store.meta.node_by_id.contains_key(to)
+        || graph.map(|g| g.node_meta.contains_key(to)).unwrap_or(false);
+    if !known_from || !known_to {
+        return FareResult::Err(format!(
+            "unknown_node: {}",
+            if !known_from { from } else { to }
+        ));
+    }
+    if from == to {
+        return FareResult::Ok(FareBody {
+            source: "computed",
+            distance_km: Some(0.0),
+            fares: FareSet {
+                normal: Some(0.0),
+                etc: Some(0.0),
+                midnight: Some(0.0),
+                holiday: if vc == VehicleClass::Light || vc == VehicleClass::Ordinary {
+                    Some(0.0)
+                } else {
+                    None
+                },
+            },
+            breakdown: Vec::new(),
+            passed: vec![(from.to_string(), node_name(store, graph, from))],
+        });
+    }
+
+    // 1. KV ペア表引き
+    let pair = store.pairs.get(from, to, vc);
+    if let Some(pair) = pair {
+        if pair.n.is_some() || pair.e.is_some() {
+            let mut passed = vec![
+                (from.to_string(), node_name(store, graph, from)),
+                (to.to_string(), node_name(store, graph, to)),
+            ];
+            if let Some(g) = graph {
+                if let Some((_, sp_path)) = g.shortest_path(from, to) {
+                    passed = sp_path
+                        .iter()
+                        .map(|id| (id.clone(), node_name(store, graph, id)))
+                        .collect();
+                }
+            }
+            return FareResult::Ok(FareBody {
+                source: "published",
+                distance_km: pair.d,
+                fares: FareSet {
+                    normal: pair.n,
+                    etc: pair.e,
+                    midnight: pair.m,
+                    holiday: pair.h,
+                },
+                breakdown: Vec::new(),
+                passed,
+            });
+        }
+        // 1.5 ETC Uターン料金のみ
+        if pair.n.is_none() && pair.e.is_none() {
+            if let Some(uturn) = pair.etc_uturn_fare {
+                return FareResult::Ok(FareBody {
+                    source: "published",
+                    distance_km: pair.d,
+                    fares: FareSet {
+                        normal: None,
+                        etc: Some(uturn),
+                        midnight: None,
+                        holiday: None,
+                    },
+                    breakdown: Vec::new(),
+                    passed: vec![
+                        (from.to_string(), node_name(store, graph, from)),
+                        (to.to_string(), node_name(store, graph, to)),
+                    ],
+                });
+            }
+        }
+    }
+
+    let fixed = store.meta.fixed.as_ref();
+    // 2. 定額ネットワーク
+    if let Some(fixed) = fixed {
+        let net_from = fixed.node_network.get(from);
+        let net_to = fixed.node_network.get(to);
+        if let (Some(nf), Some(nt)) = (net_from, net_to) {
+            if nf == nt {
+                if let Some(net) = fixed.networks.get(nf) {
+                    if let Some(fare) = net.fares[vc.idx()] {
+                        let mut distance: Option<f64> = None;
+                        let mut passed = vec![
+                            (from.to_string(), node_name(store, graph, from)),
+                            (to.to_string(), node_name(store, graph, to)),
+                        ];
+                        if let Some(g) = graph {
+                            if let Some((sp_dist, sp_path)) = g.shortest_path(from, to) {
+                                distance = Some(js_round(sp_dist * 10.0) / 10.0);
+                                passed = sp_path
+                                    .iter()
+                                    .map(|id| (id.clone(), node_name(store, graph, id)))
+                                    .collect();
+                            }
+                        }
+                        return FareResult::Ok(FareBody {
+                            source: "flat",
+                            distance_km: distance,
+                            fares: FareSet {
+                                normal: Some(fare),
+                                etc: Some(fare),
+                                midnight: None,
+                                holiday: None,
+                            },
+                            breakdown: Vec::new(),
+                            passed,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 2.5 ゲートウェイ経由
+    if let Some(fixed) = fixed {
+        if let Some(gateways) = &fixed.gateways {
+            let net_from = fixed.node_network.get(from).cloned();
+            let net_to = fixed.node_network.get(to).cloned();
+            if net_from != net_to {
+                let gw_from: Vec<FixedGateway> = net_from
+                    .as_ref()
+                    .and_then(|n| gateways.get(n))
+                    .cloned()
+                    .unwrap_or_default();
+                let gw_to: Vec<FixedGateway> = net_to
+                    .as_ref()
+                    .and_then(|n| gateways.get(n))
+                    .cloned()
+                    .unwrap_or_default();
+                let flat_from: Option<f64> = if net_from.is_some() && !gw_from.is_empty() {
+                    fixed
+                        .networks
+                        .get(net_from.as_ref().unwrap())
+                        .and_then(|n| n.fares[vc.idx()])
+                } else {
+                    None
+                };
+                let flat_to: Option<f64> = if net_to.is_some() && !gw_to.is_empty() {
+                    fixed
+                        .networks
+                        .get(net_to.as_ref().unwrap())
+                        .and_then(|n| n.fares[vc.idx()])
+                } else {
+                    None
+                };
+                if flat_from.is_some() || flat_to.is_some() {
+                    let from_points: Vec<String> = if flat_from.is_some() {
+                        gw_from.iter().map(|g| g.graph_node.clone()).collect()
+                    } else {
+                        vec![from.to_string()]
+                    };
+                    let to_points: Vec<String> = if flat_to.is_some() {
+                        gw_to.iter().map(|g| g.graph_node.clone()).collect()
+                    } else {
+                        vec![to.to_string()]
+                    };
+                    let mut best_combo: Option<(LegResult, f64)> = None;
+                    for ga in &from_points {
+                        for gb in &to_points {
+                            let leg = match leg_fare(store, graph, ga, gb, vc, true, false) {
+                                Some(l) => l,
+                                None => continue,
+                            };
+                            let leg_normal = match leg.fares.normal {
+                                Some(n) => n,
+                                None => continue,
+                            };
+                            let total = flat_from.unwrap_or(0.0) + leg_normal + flat_to.unwrap_or(0.0);
+                            if best_combo
+                                .as_ref()
+                                .map(|(_, t)| total < *t)
+                                .unwrap_or(true)
+                            {
+                                best_combo = Some((leg, total));
+                            }
+                        }
+                    }
+                    if let Some((leg, total)) = best_combo {
+                        let fares = FareSet {
+                            normal: Some(total),
+                            etc: leg
+                                .fares
+                                .etc
+                                .map(|e| flat_from.unwrap_or(0.0) + e + flat_to.unwrap_or(0.0)),
+                            midnight: None,
+                            holiday: None,
+                        };
+                        let mut breakdown: Vec<BreakdownRow> = Vec::new();
+                        if let (Some(ff), Some(nf)) = (flat_from, &net_from) {
+                            breakdown.push(BreakdownRow {
+                                route_id: nf.clone(),
+                                route_name: fixed
+                                    .networks
+                                    .get(nf)
+                                    .map(|n| n.name.clone())
+                                    .unwrap_or_else(|| nf.clone()),
+                                company_id: store
+                                    .meta
+                                    .node_by_id
+                                    .get(from)
+                                    .map(|&i| store.meta.nodes[i].company.clone())
+                                    .unwrap_or_default(),
+                                km: 0.0,
+                                fare_share: ff,
+                            });
+                        }
+                        if !leg.steps.is_empty() {
+                            if let Some(ln) = leg.fares.normal {
+                                if ln > 0.0 {
+                                    breakdown.extend(build_breakdown(store, &leg.steps, ln, vc));
+                                }
+                            }
+                        }
+                        if let (Some(ft), Some(nt)) = (flat_to, &net_to) {
+                            breakdown.push(BreakdownRow {
+                                route_id: nt.clone(),
+                                route_name: fixed
+                                    .networks
+                                    .get(nt)
+                                    .map(|n| n.name.clone())
+                                    .unwrap_or_else(|| nt.clone()),
+                                company_id: store
+                                    .meta
+                                    .node_by_id
+                                    .get(to)
+                                    .map(|&i| store.meta.nodes[i].company.clone())
+                                    .unwrap_or_default(),
+                                km: 0.0,
+                                fare_share: ft,
+                            });
+                        }
+                        let mut passed_ids: Vec<String> = vec![from.to_string()];
+                        for id in &leg.path {
+                            if passed_ids.last().map(|s| s.as_str()) != Some(id.as_str()) {
+                                passed_ids.push(id.clone());
+                            }
+                        }
+                        if passed_ids.last().map(|s| s.as_str()) != Some(to) {
+                            passed_ids.push(to.to_string());
+                        }
+                        return FareResult::Ok(FareBody {
+                            source: "computed",
+                            distance_km: Some(leg.dist),
+                            fares,
+                            breakdown,
+                            passed: passed_ids
+                                .iter()
+                                .map(|id| (id.clone(), node_name(store, graph, id)))
+                                .collect(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let try_composition = |allow_multi: bool| -> Option<FareBody> {
+        let _t = std::time::Instant::now();
+        let comp = compose_across_regions(store, graph, from, to, vc, allow_multi);
+        stats::add(if allow_multi { 3 } else { 1 }, _t.elapsed().as_nanos());
+        let comp = comp?;
+        if comp.fares.normal.is_some() || comp.fares.etc.is_some() {
+            Some(comp_to_body(store, graph, comp, vc))
+        } else {
+            None
+        }
+    };
+    let try_kv_chain = || -> Option<FareBody> {
+        let _t = std::time::Instant::now();
+        let comp = compose_kv_chain(store, graph, from, to, vc);
+        stats::add(2, _t.elapsed().as_nanos());
+        let comp = comp?;
+        if comp.fares.normal.is_some() || comp.fares.etc.is_some() {
+            Some(comp_to_body(store, graph, comp, vc))
+        } else {
+            None
+        }
+    };
+
+    // 3. グラフ計算 → 2.6 → 2.7 → 2.8
+    if graph.is_some() {
+        let _t = std::time::Instant::now();
+        let leg = leg_fare(store, graph, from, to, vc, true, true);
+        stats::add(0, _t.elapsed().as_nanos());
+        if let Some(leg) = leg {
+            if let Some(normal) = leg.fares.normal {
+                return FareResult::Ok(FareBody {
+                    source: "computed",
+                    distance_km: Some(leg.dist),
+                    fares: leg.fares,
+                    breakdown: build_breakdown(store, &leg.steps, normal, vc),
+                    passed: leg
+                        .path
+                        .iter()
+                        .map(|id| (id.clone(), node_name(store, graph, id)))
+                        .collect(),
+                });
+            }
+        }
+        if let Some(body) = try_composition(false) {
+            return FareResult::Ok(body);
+        }
+        if let Some(body) = try_kv_chain() {
+            return FareResult::Ok(body);
+        }
+        if let Some(body) = try_composition(true) {
+            return FareResult::Ok(body);
+        }
+        return FareResult::Err("no_route_in_graph".to_string());
+    }
+    if let Some(body) = try_composition(false) {
+        return FareResult::Ok(body);
+    }
+    if let Some(body) = try_kv_chain() {
+        return FareResult::Ok(body);
+    }
+    if let Some(body) = try_composition(true) {
+        return FareResult::Ok(body);
+    }
+    FareResult::Err("no_data".to_string())
+}
+
+/// FIX9 端点チェック付き公開エントリ（departure=null）
+pub fn get_fare(store: &Store, graph: Option<&Graph>, from: &str, to: &str, vc: VehicleClass) -> FareResult {
+    if from == to {
+        return get_fare_inner(store, graph, from, to, vc);
+    }
+    let from_meta = store
+        .meta
+        .node_by_id
+        .get(from)
+        .map(|&i| &store.meta.nodes[i]);
+    let to_meta = store
+        .meta
+        .node_by_id
+        .get(to)
+        .map(|&i| &store.meta.nodes[i]);
+
+    let mut travel_sign: Option<i64> = None;
+    if let (Some(fm), Some(tm)) = (from_meta, to_meta) {
+        if !fm.route.is_empty() && fm.route == tm.route {
+            if let (Some(fo), Some(to_ord)) = (fm.ord, tm.ord) {
+                let d = to_ord - fo;
+                travel_sign = Some(if d > 0.0 {
+                    1
+                } else if d < 0.0 {
+                    -1
+                } else {
+                    0
+                });
+            }
+        }
+    }
+    if from_meta.map(|m| m.entry.as_deref()) == Some(Some("no")) {
+        return FareResult::Err(format!("entry_not_allowed: {from}"));
+    }
+    if to_meta.map(|m| m.exit.as_deref()) == Some(Some("no")) {
+        return FareResult::Err(format!("exit_not_allowed: {to}"));
+    }
+    if let (Some(dir), Some(sign)) = (from_meta.and_then(|m| m.entry_dir), travel_sign) {
+        if sign != 0 && sign as f64 != dir {
+            return FareResult::Err(format!("entry_direction_not_allowed: {from}"));
+        }
+    }
+    if let (Some(dir), Some(sign)) = (to_meta.and_then(|m| m.exit_dir), travel_sign) {
+        if sign != 0 && sign as f64 != dir {
+            return FareResult::Err(format!("exit_direction_not_allowed: {to}"));
+        }
+    }
+
+    let result = get_fare_inner(store, graph, from, to, vc);
+    let mut body = match result {
+        FareResult::Ok(b) => b,
+        err => return err,
+    };
+    let mut etc_restricted = from_meta.map(|m| m.entry.as_deref()) == Some(Some("etc"))
+        || to_meta.map(|m| m.exit.as_deref()) == Some(Some("etc"));
+    if !etc_restricted {
+        if let Some(dir) = from_meta.and_then(|m| m.entry_etc_dir) {
+            etc_restricted = travel_sign.is_none() || travel_sign.unwrap() as f64 == dir;
+        }
+    }
+    if etc_restricted {
+        body.fares.normal = None;
+        if body.fares.normal.is_none()
+            && body.fares.etc.is_none()
+            && body.fares.midnight.is_none()
+            && body.fares.holiday.is_none()
+        {
+            return FareResult::Err("etc_only_endpoint".to_string());
+        }
+        body.breakdown = Vec::new();
+    }
+    FareResult::Ok(body)
+}
+
+pub fn to_class_result(result: FareResult) -> crate::shard::ClassResult {
+    match result {
+        FareResult::Err(reason) => crate::shard::ClassResult::Err { reason },
+        FareResult::Ok(body) => crate::shard::ClassResult::Ok {
+            source: body.source,
+            fares: body.fares,
+            distance_km: body.distance_km,
+            passed: body.passed,
+            breakdown: body.breakdown,
+        },
+    }
+}
+
+// Arc は将来の共有用（現状未使用警告回避）
+#[allow(dead_code)]
+fn _arc_marker(_: Arc<str>) {}

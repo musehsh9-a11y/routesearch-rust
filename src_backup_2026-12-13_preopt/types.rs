@@ -1,0 +1,211 @@
+// types.ts の移植（事前計算に必要な型のみ。Env/KV 等は対象外）
+use indexmap::IndexMap;
+use std::sync::Arc as Rc;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum VehicleClass {
+    Light = 0,
+    Ordinary = 1,
+    Medium = 2,
+    Large = 3,
+    ExtraLarge = 4,
+}
+
+pub const VEHICLE_CLASSES: [VehicleClass; 5] = [
+    VehicleClass::Light,
+    VehicleClass::Ordinary,
+    VehicleClass::Medium,
+    VehicleClass::Large,
+    VehicleClass::ExtraLarge,
+];
+
+impl VehicleClass {
+    pub fn name(self) -> &'static str {
+        match self {
+            VehicleClass::Light => "light",
+            VehicleClass::Ordinary => "ordinary",
+            VehicleClass::Medium => "medium",
+            VehicleClass::Large => "large",
+            VehicleClass::ExtraLarge => "extra_large",
+        }
+    }
+    pub fn from_name(s: &str) -> Option<VehicleClass> {
+        VEHICLE_CLASSES.iter().copied().find(|c| c.name() == s)
+    }
+    pub fn idx(self) -> usize {
+        self as usize
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RateClass {
+    Normal,
+    Near,
+    BSection,
+    Special,
+    Kanmon,
+    Hannawa,
+    Okinawa,
+}
+
+impl RateClass {
+    pub fn from_name(s: &str) -> RateClass {
+        match s {
+            "normal" => RateClass::Normal,
+            "near" => RateClass::Near,
+            "b_section" => RateClass::BSection,
+            "special" => RateClass::Special,
+            "kanmon" => RateClass::Kanmon,
+            "hannawa" => RateClass::Hannawa,
+            "okinawa" => RateClass::Okinawa,
+            // TS は cls as RateClass で素通しし、未知値は RATES 引きで落ちる。
+            // 実データの parts は上記7種のみ（確認済み）。
+            other => panic!("unknown rate class: {other}"),
+        }
+    }
+}
+
+/// fare_engine のセグメント: (km, rate_class, route?)
+#[derive(Clone, Debug)]
+pub struct Segment {
+    pub km: f64,
+    pub cls: RateClass,
+    pub route: Option<Rc<str>>,
+}
+
+/// 経路ステップ: セグメント + 端点施設名
+#[derive(Clone, Debug)]
+pub struct Step {
+    pub km: f64,
+    pub cls: RateClass,
+    pub route: Rc<str>,
+    pub from_fac: Rc<str>,
+    pub to_fac: Rc<str>,
+}
+
+/// KV ペア表の値（x は etc_uturn_fare のみ使う）
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PairFare {
+    pub n: Option<f64>,
+    pub e: Option<f64>,
+    pub m: Option<f64>,
+    pub h: Option<f64>,
+    pub d: Option<f64>,
+    pub etc_uturn_fare: Option<f64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct NodeMeta {
+    pub id: String,
+    pub name: String,
+    pub route: String,
+    pub route_name: String,
+    pub company: String,
+    pub kind: String,
+    pub lat: Option<f64>,
+    pub lon: Option<f64>,
+    pub entry: Option<String>,
+    pub exit: Option<String>,
+    pub entry_dir: Option<f64>,
+    pub exit_dir: Option<f64>,
+    pub entry_etc_dir: Option<f64>,
+    pub ord: Option<f64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct GraphNodeMeta {
+    pub name: String,
+    pub route: String,
+    pub company: String,
+    pub kind: String,
+}
+
+/// M:graph の parts 1要素: [km, rate_class, zone_unresolved]
+pub type GraphPart = (f64, RateClass, bool);
+
+#[derive(Clone, Debug)]
+pub struct GraphEdge {
+    pub a: String,
+    pub b: String,
+    pub km: f64,
+    pub route: String,
+    pub parts: Vec<GraphPart>,
+    pub ns: Option<f64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct GraphData {
+    pub nodes: IndexMap<String, GraphNodeMeta>,
+    pub edges: Vec<GraphEdge>,
+    pub restricted_pairs: Vec<((String, String), (String, String))>,
+    pub transitions: IndexMap<String, Vec<(String, String)>>,
+    pub same_road_pairs: Vec<(String, String)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FixedGateway {
+    pub node: String,
+    pub graph_node: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct FixedPortal {
+    pub a: String,
+    pub b: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct FlatNetwork {
+    pub name: String,
+    /// 車種 index 順。未登録は None
+    pub fares: [Option<f64>; 5],
+}
+
+#[derive(Clone, Debug)]
+pub struct PairNetwork {
+    pub name: String,
+    pub nodes: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FixedData {
+    pub networks: IndexMap<String, FlatNetwork>,
+    pub node_network: IndexMap<String, String>,
+    pub gateways: Option<IndexMap<String, Vec<FixedGateway>>>,
+    pub pair_networks: Option<IndexMap<String, PairNetwork>>,
+    pub portals: Option<Vec<FixedPortal>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct MatrixData {
+    pub pairs: std::collections::HashMap<String, f64>,
+    // endpoint_offsets は FIX44-A' で接続しないため保持のみ（未使用）
+    #[allow(dead_code)]
+    pub endpoint_offsets: IndexMap<String, f64>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FareSet {
+    pub normal: Option<f64>,
+    pub etc: Option<f64>,
+    pub midnight: Option<f64>,
+    pub holiday: Option<f64>,
+}
+
+/// JS Math.round 互換（0.5 は +∞ 方向）。対象は非負値が前提だが一般形で実装。
+pub fn js_round(x: f64) -> f64 {
+    // Math.round は -0.5..0 で -0 を返す等、厳密には floor(x+0.5) と
+    // 大きな値で差が出る。本エンジンの対象（距離・座標・料金）では
+    // floor(x + 0.5) で一致する範囲のみ使われる。
+    (x + 0.5).floor()
+}
+
+/// JS String(number) 互換のうち、本エンジンで使う範囲（座標キー生成）。
+/// 整数値は小数点なし、それ以外は最短往復表現（Rust Display と一致する範囲）。
+pub fn js_num_str(x: f64) -> String {
+    if x == x.trunc() && x.abs() < 1e21 {
+        format!("{}", x as i64)
+    } else {
+        format!("{x}")
+    }
+}
