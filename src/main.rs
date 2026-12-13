@@ -24,6 +24,10 @@ use std::sync::Arc;
 use std::time::Instant;
 use types::VEHICLE_CLASSES;
 
+// エンジン版。計算結果に影響し得る変更を入れたら必ず上げること。
+// manifest に記録され、再開判定で照合される（旧版の結果を再利用しない）。
+const ENGINE_VERSION: &str = "rsfare-2";
+
 fn parse_args(args: &[String]) -> (Vec<String>, HashMap<String, String>, HashSet<String>) {
     let mut positional = Vec::new();
     let mut opts: HashMap<String, String> = HashMap::new();
@@ -127,6 +131,10 @@ fn is_complete(out_dir: &Path, row: Option<&serde_json::Value>, data_version: &s
     if row.get("format").and_then(|v| v.as_str()) != Some("bin") {
         return false;
     }
+    // エンジン版が違う（版記録の無い旧 manifest 含む）結果は再利用しない
+    if row.get("engineVersion").and_then(|v| v.as_str()) != Some(ENGINE_VERSION) {
+        return false;
+    }
     let file = row
         .get("file")
         .and_then(|v| v.as_str())
@@ -165,18 +173,7 @@ fn compute_origin_limited(
     let mut source_counts: HashMap<String, usize> = HashMap::new();
     let progress = std::env::var("RSFARE_PROGRESS").map(|v| v.parse::<usize>().unwrap_or(100)).unwrap_or(0);
     let t_origin = Instant::now();
-    let skip_dests: usize = std::env::var("RSFARE_SKIP_DESTS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
-    for (dest_idx, dest) in store
-        .meta
-        .nodes
-        .iter()
-        .skip(skip_dests)
-        .take(limit_dests)
-        .enumerate()
-    {
+    for (dest_idx, dest) in store.meta.nodes.iter().take(limit_dests).enumerate() {
         if progress > 0 && (dest_idx + 1) % progress == 0 {
             eprintln!(
                 "  {} dest {}/{} elapsed={:.1}s",
@@ -400,6 +397,13 @@ fn cmd_precompute(opts: &HashMap<String, String>) -> i32 {
                 let t0 = Instant::now();
                 let (results, ok_count, no_count, source_counts) =
                     compute_origin(&store, origin_index, &string_set, &node_id_set)?;
+                if results.len() != store.meta.nodes.len() {
+                    return Err(format!(
+                        "宛先数がノード数と一致しない: {} != {}（シャードは書かない）",
+                        results.len(),
+                        store.meta.nodes.len()
+                    ));
+                }
                 let data = encode_shard(&meta, origin_index, &results)?;
                 let name = shard_file_name(origin_index);
                 let tmp = out_dir.join(format!("{name}.tmp-{}-{tid}", std::process::id()));
@@ -418,6 +422,7 @@ fn cmd_precompute(opts: &HashMap<String, String>) -> i32 {
                     "sourceCounts": source_counts,
                     "elapsedMs": elapsed_ms,
                     "dataVersion": data_version,
+                    "engineVersion": ENGINE_VERSION,
                     "finishedAt": chrono_now_iso(),
                 });
                 writeln!(manifest_file, "{row}").map_err(|e| format!("manifest write: {e}"))?;
@@ -540,6 +545,7 @@ fn cmd_verify_vectors(opts: &HashMap<String, String>) -> i32 {
     let lines = Arc::new(lines);
     let next = Arc::new(AtomicUsize::new(0));
     let mismatch = Arc::new(AtomicUsize::new(0));
+    let compared = Arc::new(AtomicUsize::new(0));
     let t0 = Instant::now();
     let mut handles = Vec::new();
     for _ in 0..parallel.max(1) {
@@ -547,6 +553,7 @@ fn cmd_verify_vectors(opts: &HashMap<String, String>) -> i32 {
         let lines = Arc::clone(&lines);
         let next = Arc::clone(&next);
         let mismatch = Arc::clone(&mismatch);
+        let compared = Arc::clone(&compared);
         handles.push(std::thread::spawn(move || {
             let graph = store.graph.as_ref();
             loop {
@@ -554,92 +561,146 @@ fn cmd_verify_vectors(opts: &HashMap<String, String>) -> i32 {
                 if idx >= lines.len() {
                     break;
                 }
-                let v: serde_json::Value = serde_json::from_str(&lines[idx]).unwrap();
+                let mut diffs: Vec<String> = Vec::new();
+                let v: serde_json::Value = match serde_json::from_str(&lines[idx]) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        diffs.push(format!("ベクタ行が JSON として壊れている: {e}"));
+                        serde_json::Value::Null
+                    }
+                };
                 let from = v["from"].as_str().unwrap_or("");
                 let to = v["to"].as_str().unwrap_or("");
-                let vc = types::VehicleClass::from_name(v["class"].as_str().unwrap_or(""))
-                    .unwrap_or(types::VehicleClass::Ordinary);
-                let result = get_fare(&store, graph, from, to, vc);
-                let mut diffs: Vec<String> = Vec::new();
-                let exp_ok = v["ok"].as_bool().unwrap_or(false);
-                match (&result, exp_ok) {
-                    (FareResult::Ok(body), true) => {
-                        if body.source != v["source"].as_str().unwrap_or("") {
-                            diffs.push(format!("source {} != {}", body.source, v["source"]));
-                        }
-                        for (slot, val) in [
-                            ("normal", body.fares.normal),
-                            ("etc", body.fares.etc),
-                            ("midnight", body.fares.midnight),
-                            ("holiday", body.fares.holiday),
-                        ] {
-                            let exp = v["fares"][slot].as_f64();
-                            if val != exp {
-                                diffs.push(format!("fares.{slot} {val:?} != {exp:?}"));
+                if from.is_empty() || to.is_empty() {
+                    diffs.push("from/to が無い".to_string());
+                }
+                let vc = match types::VehicleClass::from_name(v["class"].as_str().unwrap_or("")) {
+                    Some(vc) => vc,
+                    None => {
+                        diffs.push(format!("未知の車種: {}", v["class"]));
+                        types::VehicleClass::Ordinary
+                    }
+                };
+                let exp_ok = match v["ok"].as_bool() {
+                    Some(b) => b,
+                    None => {
+                        diffs.push("ok が bool でない".to_string());
+                        false
+                    }
+                };
+                if diffs.is_empty() {
+                    let result = get_fare(&store, graph, from, to, vc);
+                    match (&result, exp_ok) {
+                        (FareResult::Ok(body), true) => {
+                            match v["source"].as_str() {
+                                Some(exp) if body.source == exp => {}
+                                other => diffs.push(format!("source {} != {other:?}", body.source)),
                             }
-                        }
-                        let exp_dist = v["distance_km"].as_f64();
-                        if body.distance_km != exp_dist {
-                            diffs.push(format!(
-                                "distance_km {:?} != {:?}",
-                                body.distance_km, exp_dist
-                            ));
-                        }
-                        let exp_passed: Vec<String> = v["passed"]
-                            .as_array()
-                            .map(|arr| {
-                                arr.iter()
-                                    .map(|x| x.as_str().unwrap_or("").to_string())
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        let got_passed: Vec<String> =
-                            body.passed.iter().map(|(id, _)| id.clone()).collect();
-                        if got_passed != exp_passed {
-                            diffs.push(format!("passed {got_passed:?} != {exp_passed:?}"));
-                        }
-                        if let Some(exp_bd) = v["breakdown"].as_array() {
-                            if body.breakdown.len() != exp_bd.len() {
-                                diffs.push(format!(
-                                    "breakdown len {} != {}",
-                                    body.breakdown.len(),
-                                    exp_bd.len()
-                                ));
-                            } else {
-                                for (got, exp) in body.breakdown.iter().zip(exp_bd.iter()) {
-                                    if got.route_id != exp["route_id"].as_str().unwrap_or("")
-                                        || got.route_name != exp["route_name"].as_str().unwrap_or("")
-                                        || got.company_id != exp["company_id"].as_str().unwrap_or("")
-                                        || Some(got.km) != exp["km"].as_f64()
-                                        || Some(got.fare_share) != exp["fare_share"].as_f64()
-                                    {
+                            for (slot, val) in [
+                                ("normal", body.fares.normal),
+                                ("etc", body.fares.etc),
+                                ("midnight", body.fares.midnight),
+                                ("holiday", body.fares.holiday),
+                            ] {
+                                // 欠落（None）と null は区別する。欠落は不一致
+                                match v["fares"].get(slot) {
+                                    None => diffs.push(format!("fares.{slot} が欠落")),
+                                    Some(exp_v) => {
+                                        let exp = exp_v.as_f64();
+                                        if !exp_v.is_null() && exp.is_none() {
+                                            diffs.push(format!("fares.{slot} が数値でも null でもない: {exp_v}"));
+                                        } else if val != exp {
+                                            diffs.push(format!("fares.{slot} {val:?} != {exp:?}"));
+                                        }
+                                    }
+                                }
+                            }
+                            match v.get("distance_km") {
+                                None => diffs.push("distance_km が欠落".to_string()),
+                                Some(exp_v) => {
+                                    let exp = exp_v.as_f64();
+                                    if !exp_v.is_null() && exp.is_none() {
+                                        diffs.push(format!("distance_km が数値でも null でもない: {exp_v}"));
+                                    } else if body.distance_km != exp {
                                         diffs.push(format!(
-                                            "breakdown {got:?} != {exp}"
+                                            "distance_km {:?} != {:?}",
+                                            body.distance_km, exp
                                         ));
-                                        break;
+                                    }
+                                }
+                            }
+                            match v["passed"].as_array() {
+                                None => diffs.push("passed が配列でない".to_string()),
+                                Some(arr) => {
+                                    if arr.iter().any(|x| !x.is_string()) {
+                                        diffs.push("passed に文字列でない要素がある".to_string());
+                                    } else {
+                                        let exp_passed: Vec<String> = arr
+                                            .iter()
+                                            .map(|x| x.as_str().unwrap_or("").to_string())
+                                            .collect();
+                                        let got_passed: Vec<String> =
+                                            body.passed.iter().map(|(id, _)| id.clone()).collect();
+                                        if got_passed != exp_passed {
+                                            diffs.push(format!("passed {got_passed:?} != {exp_passed:?}"));
+                                        }
+                                    }
+                                }
+                            }
+                            // breakdown は任意（rerun1 ベクタには無い）。ある場合は厳格に見る
+                            if let Some(bd) = v.get("breakdown") {
+                                match bd.as_array() {
+                                    None => diffs.push("breakdown が配列でない".to_string()),
+                                    Some(exp_bd) => {
+                                        if body.breakdown.len() != exp_bd.len() {
+                                            diffs.push(format!(
+                                                "breakdown len {} != {}",
+                                                body.breakdown.len(),
+                                                exp_bd.len()
+                                            ));
+                                        } else {
+                                            for (got, exp) in body.breakdown.iter().zip(exp_bd.iter()) {
+                                                if got.route_id != exp["route_id"].as_str().unwrap_or("")
+                                                    || got.route_name != exp["route_name"].as_str().unwrap_or("")
+                                                    || got.company_id != exp["company_id"].as_str().unwrap_or("")
+                                                    || exp["route_id"].as_str().is_none()
+                                                    || exp["route_name"].as_str().is_none()
+                                                    || exp["company_id"].as_str().is_none()
+                                                    || Some(got.km) != exp["km"].as_f64()
+                                                    || Some(got.fare_share) != exp["fare_share"].as_f64()
+                                                {
+                                                    diffs.push(format!(
+                                                        "breakdown {got:?} != {exp}"
+                                                    ));
+                                                    break;
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
-                    (FareResult::Err(reason), false) => {
-                        let exp_reason = v["reason"].as_str().unwrap_or("");
-                        if !exp_reason.is_empty() && reason != exp_reason {
-                            diffs.push(format!("reason {reason} != {exp_reason}"));
+                        (FareResult::Err(reason), false) => {
+                            match v["reason"].as_str() {
+                                Some(exp) if !exp.is_empty() && reason == exp => {}
+                                other => diffs.push(format!("reason {reason} != {other:?}")),
+                            }
+                        }
+                        (FareResult::Ok(_), false) => {
+                            diffs.push("ok=true != expected ok=false".to_string());
+                        }
+                        (FareResult::Err(reason), true) => {
+                            diffs.push(format!("ok=false ({reason}) != expected ok=true"));
                         }
                     }
-                    (FareResult::Ok(_), false) => {
-                        diffs.push("ok=true != expected ok=false".to_string());
-                    }
-                    (FareResult::Err(reason), true) => {
-                        diffs.push(format!("ok=false ({reason}) != expected ok=true"));
-                    }
                 }
+                compared.fetch_add(1, Ordering::SeqCst);
                 if !diffs.is_empty() {
                     let n = mismatch.fetch_add(1, Ordering::SeqCst) + 1;
                     if n <= 50 {
                         println!(
-                            "MISMATCH {from} -> {to} ({}): {}",
+                            "MISMATCH line {} {from} -> {to} ({}): {}",
+                            idx + 1,
                             vc.name(),
                             diffs.join("; ")
                         );
@@ -648,18 +709,26 @@ fn cmd_verify_vectors(opts: &HashMap<String, String>) -> i32 {
             }
         }));
     }
+    let mut join_failed = false;
     for h in handles {
-        let _ = h.join();
+        if h.join().is_err() {
+            join_failed = true;
+            eprintln!("verify-vectors ワーカーが panic した");
+        }
     }
     let mm = mismatch.load(Ordering::SeqCst);
+    let cmp = compared.load(Ordering::SeqCst);
     println!(
-        "verify-vectors: total={total} match={} mismatch={mm} elapsed={:.1}s",
-        total - mm,
+        "verify-vectors: total={total} compared={cmp} match={} mismatch={mm} elapsed={:.1}s",
+        cmp.saturating_sub(mm),
         t0.elapsed().as_secs_f64()
     );
-    if mm == 0 {
+    if mm == 0 && cmp == total && !join_failed {
         0
     } else {
+        if cmp != total {
+            eprintln!("比較件数が総数と一致しない: compared={cmp} total={total}");
+        }
         1
     }
 }
@@ -699,7 +768,7 @@ fn cmd_bench_origin(opts: &HashMap<String, String>) -> i32 {
             let shard = encode_shard(&meta, origin_index, &results).unwrap();
             println!(
                 "bench-origin {origin_id} idx={origin_index} dest={} ok={ok} no={no} sources={sources:?} shard={} bytes elapsed={elapsed:.2}s",
-                store.meta.nodes.len(),
+                results.len(),
                 shard.len()
             );
             eprintln!("stages: {}", fare::stats::report());

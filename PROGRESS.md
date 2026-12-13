@@ -22,3 +22,4 @@
   - 結果: 宛先500件 46.0s→34.1s、全 dest 192.5s (従来見込み約256s)、RSS 全 dest 単スレッド 931MB。Mac M1 10並列見込み約6〜7時間 (従来8〜11時間)。
   - 一致検証: rerun1 6,605件 + TS対照3,000件 全一致 (高速化途中で1回、最終版でも再実行)。
   - 注意: クロードのコードレビュー (14:35) の対象はこの高速化後の最終版。枝刈りの等価性論証がレビュー要点に追加される。
+- クロードレビュー取得済み（2026-12-13 21:29 JST、CLAUDE_REVIEW.md）。移植ミスなし。指摘1〜3を同日夜に修正: (1) RSFARE_SKIP_DESTS 削除＋precompute で宛先数==ノード数必須（不一致ならシャードを書かない） (2) verify-vectors は compared 件数を数え、panic/join失敗・壊れた行・未知車種・期待値欠落（fares/distance_km/passed/reason/source）を不一致として非0終了 (3) manifest に engineVersion（ENGINE_VERSION="rsfare-2"）を記録し再開判定で照合（版なし旧manifestは再計算）。検証: xcheck 3,000件 compared=3000 match=3000 mismatch=0 終了コード0。壊れたベクタ3行は mismatch=3 終了コード1。RSFARE_SKIP_DESTS=2 でも bench dest=3（無効化確認）。版なしmanifestは未計算判定で再計算に入ること、現行版manifestはスキップされることを確認。rerun1 6,605件ベクタファイルは手元に無く今回未再実行（変更は main.rs の運用まわりで計算ロジック不変）。指摘4・5（制限辺32本以上・JSON null扱い）の実データ確認は未実施で残る。
