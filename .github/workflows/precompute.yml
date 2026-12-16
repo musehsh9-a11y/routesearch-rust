@@ -1,0 +1,86 @@
+name: Precompute shards
+
+# RouteSearch 事前計算（全2,649起点 x 2,649宛先 x 5車種）を
+# GitHub Actions のマトリックス並列で実行し、シャードを artifact で回収する。
+# 入力データは data/api-data-<data_version>.tar.gz（kv_meta + kv_shards）。
+# デプロイ・R2アップロードはここでは行わない。
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "sample = 41起点の速度実測 / full = 全起点"
+        type: choice
+        options: [sample, full]
+        default: sample
+      data_version:
+        description: "入力データのバージョン（data/api-data-<version>.tar.gz）"
+        type: string
+        default: "2026-12-16.58"
+      workers_total:
+        description: "full時の総分割数"
+        type: string
+        default: "20"
+      workers:
+        description: "full時に実行するworker id（JSON配列、再実行時は部分指定可）"
+        type: string
+        default: "[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19]"
+
+jobs:
+  sample:
+    if: inputs.mode == 'sample'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract input data
+        run: |
+          mkdir -p api-data out
+          tar xzf "data/api-data-${{ inputs.data_version }}.tar.gz" -C api-data
+          ls api-data | wc -l
+      - name: Build
+        run: |
+          nproc; free -g | head -2; rustc --version
+          time cargo build --release
+      - name: Sample precompute (41 origins, parallel 4)
+        run: |
+          time ./target/release/rsfare precompute \
+            --data-dir api-data --out-dir out --parallel 4 \
+            --origins AKITA-01,CHUO_NAGANO-01,HOKURIKU-04,JB28-05,JOSHINETSU-21,KEN_O-02,MEIKAN-32,SHIN_KUKO-15,STN-044,STN-110,TEN-KANTO03-09,TEN-KANTO04-45,TEN-NIIGATA04-14,TEN-TOHOKU01-39,TOHOKU-42,TOMEI-04,TWN-HIROSHIMA-28,TWN-KYUSHU_KITA-02,TWN-NAGASAKI-13,TWN-SANIN-00,TWN-YAMAGUCHI-05,HSN-031,HSN-098,HSN-168,NGN-061,FKF-002,FKK-025,KENODO-37,YUASA_GOBO-04,HOKURIKU-59,DAINI_SHINMEI-07,HSN-178,SUPP-FREE19-050,SUPP-FREE19-116,SUPP-FREE20-036,KEINAWA-00,SANIN-31,NISHI_KYUSHU-10,BANTAN-13,YAMAGUCHI_UBE-09,YAGIYAMA-01
+          ls out | wc -l; du -sh out; cat out/manifest-*.jsonl | wc -l
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shards-sample-${{ inputs.data_version }}
+          path: out/
+          compression-level: 0
+          retention-days: 14
+
+  full:
+    if: inputs.mode == 'full'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        worker: ${{ fromJSON(inputs.workers) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract input data
+        run: |
+          mkdir -p api-data out
+          tar xzf "data/api-data-${{ inputs.data_version }}.tar.gz" -C api-data
+      - name: Build
+        run: cargo build --release
+      - name: Precompute worker ${{ matrix.worker }}
+        run: |
+          echo "worker ${{ matrix.worker }} / ${{ inputs.workers_total }}"
+          time ./target/release/rsfare precompute \
+            --data-dir api-data --out-dir out --parallel 4 \
+            --worker-id ${{ matrix.worker }} --workers ${{ inputs.workers_total }}
+          ls out | wc -l; du -sh out; cat out/manifest-*.jsonl | wc -l
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shards-${{ inputs.data_version }}-w${{ matrix.worker }}
+          path: out/
+          compression-level: 0
+          retention-days: 14
