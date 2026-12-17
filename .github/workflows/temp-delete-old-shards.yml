@@ -31,7 +31,7 @@ jobs:
                   res=body.get("result") or {}
                   batch=res.get("objects",[]) if isinstance(res,dict) else res
                   objs+=batch
-                  cursor=(body.get("result_info") or {}).get("cursor") if isinstance(res,dict) else None
+                  cursor=(body.get("result_info") or {}).get("cursor")
                   if not cursor or not batch: break
               return objs
           old=list_prefix(OLD); new=list_prefix(NEW)
