@@ -40,15 +40,26 @@ jobs:
           print(f"BEFORE new prefix={NEW} objects={len(new)} bytes={new_bytes}")
           assert len(new)==2650, f"new count {len(new)} != 2650, abort"
           assert all(o["key"].startswith(OLD) for o in old)
+          import time
           def delete(o):
               key=urllib.parse.quote(o["key"],safe="")
-              st,body=req("DELETE",f"/accounts/{acct}/r2/buckets/{bucket}/objects/{key}")
-              return o["key"],st,body.get("success")
-          fails=[]
-          with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
-              for key,st,ok in ex.map(delete,old):
-                  if not ok: fails.append((key,st))
-          print(f"deleted={len(old)-len(fails)} fails={len(fails)} {fails[:5]}")
+              for attempt in range(8):
+                  st,body=req("DELETE",f"/accounts/{acct}/r2/buckets/{bucket}/objects/{key}")
+                  if body.get("success") or st==404: return o["key"],st,True
+                  time.sleep(min(30,2**attempt))
+              return o["key"],st,False
+          remaining=old; total_deleted=0
+          for round_ in range(6):
+              if not remaining: break
+              fails=[]
+              with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+                  for key,st,ok in ex.map(delete,remaining):
+                      if not ok: fails.append({"key":key})
+              total_deleted+=len(remaining)-len(fails)
+              print(f"round={round_} deleted_total={total_deleted} fails={len(fails)}")
+              remaining=fails
+              if remaining: time.sleep(20)
+          print(f"deleted={total_deleted} fails={len(remaining)}")
           old2=list_prefix(OLD); new2=list_prefix(NEW)
           print(f"AFTER old objects={len(old2)} bytes={sum(o.get('size',0) for o in old2)}")
           print(f"AFTER new objects={len(new2)} bytes={sum(o.get('size',0) for o in new2)}")
