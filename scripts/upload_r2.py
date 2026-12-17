@@ -22,6 +22,7 @@ import concurrent.futures
 import glob
 import json
 import os
+import random
 import sys
 import time
 import urllib.error
@@ -117,18 +118,25 @@ def put_object(token, account_id, bucket, key, path):
         data = f.read()
     quoted = urllib.parse.quote(key, safe="/")
     last = None
-    for attempt in range(4):
-        status, body = api_request(
-            "PUT",
-            f"/accounts/{account_id}/r2/buckets/{bucket}/objects/{quoted}",
-            token,
-            data=data,
-            content_type="application/octet-stream",
-        )
+    # Cloudflare APIのレート制限(429)に当たるため、長めの指数バックオフで粘る。
+    # 20ジョブ並列×スレッド並列だと一斉に429になるのでジッタでばらす。
+    for attempt in range(15):
+        try:
+            status, body = api_request(
+                "PUT",
+                f"/accounts/{account_id}/r2/buckets/{bucket}/objects/{quoted}",
+                token,
+                data=data,
+                content_type="application/octet-stream",
+            )
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            status, body = 0, {"errors": [str(e)]}
         if status in (200, 201) and body.get("success"):
             return key, len(data)
         last = (status, body.get("errors"))
-        time.sleep(2 * (attempt + 1))
+        if status not in (0, 429) and status < 500:
+            break
+        time.sleep(min(90, 5 * (2**attempt)) + random.uniform(0, 10))
     raise RuntimeError(f"PUT failed {key}: status={last[0]} errors={last[1]}")
 
 
@@ -171,7 +179,8 @@ def cmd_upload(args, token, account_id):
     print(f"worker {args.worker}: uploading {len(jobs)} objects, {total} bytes")
     done = 0
     done_bytes = 0
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+    # 20ジョブ並列で走るため、ジョブ内は2並列まで（429回避）
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
         futures = [
             ex.submit(put_object, token, account_id, args.bucket, key, path)
             for key, path in jobs
