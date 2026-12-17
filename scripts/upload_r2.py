@@ -80,6 +80,14 @@ def resolve_account_id(token):
 
 
 def ensure_bucket(token, account_id, bucket):
+    # 切り分け用: 一覧が引けるか（R2有効化・権限の確認）
+    ls, lb = api_request("GET", f"/accounts/{account_id}/r2/buckets", token)
+    if ls == 200 and lb.get("success"):
+        result = lb.get("result") or {}
+        buckets = result.get("buckets", []) if isinstance(result, dict) else result
+        print(f"r2 buckets list ok: {[b.get('name') for b in buckets]}")
+    else:
+        print(f"r2 buckets list failed: status={ls} errors={lb.get('errors')}")
     status, body = api_request(
         "GET", f"/accounts/{account_id}/r2/buckets/{bucket}", token
     )
