@@ -18,9 +18,15 @@ jobs:
               r=urllib.request.Request(API+path,headers={"Authorization":f"Bearer {token}"},method=method)
               try:
                   with urllib.request.urlopen(r,timeout=120) as resp:
-                      return resp.status,json.loads(resp.read() or b"{}")
+                      raw=resp.read()
+                      try: return resp.status,json.loads(raw or b"{}")
+                      except Exception: return resp.status,{"success":resp.status<300}
               except urllib.error.HTTPError as e:
-                  return e.code,json.loads(e.read() or b"{}")
+                  raw=e.read()
+                  try: return e.code,json.loads(raw or b"{}")
+                  except Exception: return e.code,{"success":False}
+              except Exception:
+                  return 0,{"success":False}
           def list_prefix(prefix):
               objs=[]; cursor=None
               while True:
