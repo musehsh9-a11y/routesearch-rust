@@ -110,29 +110,25 @@ def show_bindings(script, settings):
         print(f"  {script}: {b.get('name')} ({b.get('type')}) {extra}")
 
 
+KV_NAMESPACE_ID = "0769a9991fd24dc2bc35d816f30ef1ee"  # FARES (api/wrangler.toml)
+
+
 def kv_bulk_put():
-    # resolve namespace id by title
-    status, body = req("GET", f"/accounts/{ACCOUNT}/storage/kv/namespaces?per_page=100")
-    if status != 200 or not body.get("success"):
-        print(f"ERROR kv list: {status} {body.get('errors')}")
-        sys.exit(1)
-    ns = next((n for n in body["result"] if n["title"] == "FARES" or n["title"].endswith("-FARES")), None)
-    if not ns:
-        print("ERROR FARES namespace not found")
-        sys.exit(1)
+    # Reference (R2) mode does not read KV; KV is only the legacy fallback.
+    # Token may lack KV permission, so failure here is non-fatal but reported.
     with open("/tmp/kv_meta.json", "rb") as f:
         data = f.read()
     items = json.loads(data)
     print(f"KV bulk put {len(items)} keys: {[i['key'] for i in items]}")
     status, body = req(
         "PUT",
-        f"/accounts/{ACCOUNT}/storage/kv/namespaces/{ns['id']}/bulk",
+        f"/accounts/{ACCOUNT}/storage/kv/namespaces/{KV_NAMESPACE_ID}/bulk",
         data=data,
         content_type="application/json",
     )
     if status != 200 or not body.get("success"):
-        print(f"ERROR kv bulk: {status} {body.get('errors')}")
-        sys.exit(1)
+        print(f"WARNING kv bulk failed (non-fatal): {status} {body.get('errors')}")
+        return
     print("KV bulk put ok")
 
 
