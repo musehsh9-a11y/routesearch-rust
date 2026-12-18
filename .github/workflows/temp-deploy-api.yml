@@ -1,0 +1,25 @@
+name: temp-deploy-api
+on:
+  workflow_dispatch:
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      DEPLOY_BLOB_KEY: ${{ secrets.DEPLOY_BLOB_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Decrypt api bundle
+        run: |
+          mkdir -p api
+          openssl enc -d -aes-256-cbc -pbkdf2 -in api-bundle.tgz.enc -pass pass:"$DEPLOY_BLOB_KEY" | tar xzf - -C api
+          ls api
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Deploy Worker
+        working-directory: api
+        run: |
+          npm ci
+          npx wrangler deploy
