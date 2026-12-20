@@ -2953,9 +2953,150 @@ fn get_fare_inner(store: &Store, graph: Option<&Graph>, from: &str, to: &str, vc
     FareResult::Err("no_data".to_string())
 }
 
+/// ハーフIC端点の迂回合成（2026-12-21、TS tryDirectionDetour と同一）。
+/// 方面制限で端点に直接出入りできない場合、同一路線の先にある
+/// 折り返し点（JCT・双子ポータル・IC）まで進んでから戻る経路を
+/// 2区間の合成で返す。
+fn try_direction_detour(
+    store: &Store,
+    graph: Option<&Graph>,
+    from: &str,
+    to: &str,
+    vc: VehicleClass,
+    blocked_entry: bool,
+    depth: usize,
+) -> Option<FareBody> {
+    if depth >= 2 {
+        return None;
+    }
+    let endpoint_id = if blocked_entry { from } else { to };
+    let endpoint = &store.meta.nodes[*store.meta.node_by_id.get(endpoint_id)?];
+    let dir = if blocked_entry {
+        endpoint.entry_dir?
+    } else {
+        endpoint.exit_dir?
+    };
+    let ep_ord = endpoint.ord?;
+    let mut beyond: Vec<&NodeMeta> = store
+        .meta
+        .nodes
+        .iter()
+        .filter(|n| {
+            !n.route.is_empty()
+                && n.route == endpoint.route
+                && n.ord_group.as_deref().unwrap_or("")
+                    == endpoint.ord_group.as_deref().unwrap_or("")
+                && n.id != from
+                && n.id != to
+                && n.ord.map_or(false, |o| {
+                    if blocked_entry {
+                        (o - ep_ord) * dir > 0.0
+                    } else {
+                        (o - ep_ord) * dir < 0.0
+                    }
+                })
+        })
+        .collect();
+    beyond.sort_by(|a, b| {
+        (a.ord.unwrap() - ep_ord)
+            .abs()
+            .partial_cmp(&(b.ord.unwrap() - ep_ord).abs())
+            .unwrap()
+    });
+    let mut portal_peers: HashMap<&str, Vec<&str>> = HashMap::new();
+    if let Some(portals) = store.meta.fixed.as_ref().and_then(|f| f.portals.as_ref()) {
+        for p in portals {
+            portal_peers.entry(p.a.as_str()).or_default().push(p.b.as_str());
+            portal_peers.entry(p.b.as_str()).or_default().push(p.a.as_str());
+        }
+    }
+    let mut candidates: Vec<(String, bool, f64)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for n in beyond {
+        let peers = portal_peers.get(n.id.as_str());
+        let ids: Vec<&str> = match peers {
+            Some(ps) if !ps.is_empty() => ps.clone(),
+            _ => vec![n.id.as_str()],
+        };
+        for id in ids {
+            if id == from || id == to || !seen.insert(id.to_string()) {
+                continue;
+            }
+            candidates.push((
+                id.to_string(),
+                n.kind == "jct" || peers.map_or(false, |ps| !ps.is_empty()),
+                (n.ord.unwrap() - ep_ord).abs(),
+            ));
+        }
+    }
+    candidates.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then(a.2.partial_cmp(&b.2).unwrap())
+    });
+    let sum = |a: Option<f64>, b: Option<f64>| match (a, b) {
+        (Some(x), Some(y)) => Some(x + y),
+        _ => None,
+    };
+    // 候補は JCT/双子優先・近い順。最初に成立した迂回を返す
+    // （全候補評価は事前計算を重くするため）。
+    for (cand, _, _) in candidates.iter().take(6) {
+        let leg1 = match get_fare_depth(store, graph, from, cand, vc, depth + 1) {
+            FareResult::Ok(b) => b,
+            FareResult::Err(_) => continue,
+        };
+        let leg2 = match get_fare_depth(store, graph, cand, to, vc, depth + 1) {
+            FareResult::Ok(b) => b,
+            FareResult::Err(_) => continue,
+        };
+        let fares = FareSet {
+            normal: sum(leg1.fares.normal, leg2.fares.normal),
+            etc: sum(leg1.fares.etc, leg2.fares.etc),
+            midnight: sum(leg1.fares.midnight, leg2.fares.midnight),
+            holiday: sum(leg1.fares.holiday, leg2.fares.holiday),
+        };
+        if fares.normal.is_none() && fares.etc.is_none() {
+            continue;
+        }
+        let mut breakdown: Vec<BreakdownRow> = Vec::new();
+        for row in leg1.breakdown.iter().chain(leg2.breakdown.iter()) {
+            if let Some(hit) = breakdown
+                .iter_mut()
+                .find(|r| r.route_id == row.route_id && r.company_id == row.company_id)
+            {
+                hit.km += row.km;
+                hit.fare_share += row.fare_share;
+            } else {
+                breakdown.push(row.clone());
+            }
+        }
+        let mut passed = leg1.passed.clone();
+        for p in &leg2.passed {
+            if passed.last().map(|l| &l.0) == Some(&p.0) {
+                continue;
+            }
+            passed.push(p.clone());
+        }
+        return Some(FareBody {
+            source: "computed",
+            distance_km: match (leg1.distance_km, leg2.distance_km) {
+                (Some(a), Some(b)) => Some(((a + b) * 10.0).round() / 10.0),
+                _ => None,
+            },
+            fares,
+            breakdown,
+            passed,
+        });
+    }
+    None
+}
+
+pub fn get_fare(store: &Store, graph: Option<&Graph>, from: &str, to: &str, vc: VehicleClass) -> FareResult {
+    get_fare_depth(store, graph, from, to, vc, 0)
+}
+
 /// FIX9 端点チェック付き公開エントリ（departure=null）
 /// 2026-12-20 TS同期: ord_group・経路パス方式の方向判定・exit_etc_dir
-pub fn get_fare(store: &Store, graph: Option<&Graph>, from: &str, to: &str, vc: VehicleClass) -> FareResult {
+fn get_fare_depth(store: &Store, graph: Option<&Graph>, from: &str, to: &str, vc: VehicleClass, depth: usize) -> FareResult {
     if from == to {
         return get_fare_inner(store, graph, from, to, vc);
     }
@@ -2995,20 +3136,24 @@ pub fn get_fare(store: &Store, graph: Option<&Graph>, from: &str, to: &str, vc: 
     if to_meta.map(|m| m.exit.as_deref()) == Some(Some("no")) {
         return FareResult::Err(format!("exit_not_allowed: {to}"));
     }
-    let dir_violation = |entry_sign: Option<i64>, exit_sign: Option<i64>| -> Option<String> {
+    // 方面違反は (理由, 入口側か) を返す。迂回合成で到達できればそちらを返す
+    let dir_violation = |entry_sign: Option<i64>, exit_sign: Option<i64>| -> Option<(String, bool)> {
         if let (Some(dir), Some(sign)) = (from_meta.and_then(|m| m.entry_dir), entry_sign) {
             if sign != 0 && sign as f64 != dir {
-                return Some(format!("entry_direction_not_allowed: {from}"));
+                return Some((format!("entry_direction_not_allowed: {from}"), true));
             }
         }
         if let (Some(dir), Some(sign)) = (to_meta.and_then(|m| m.exit_dir), exit_sign) {
             if sign != 0 && sign as f64 != dir {
-                return Some(format!("exit_direction_not_allowed: {to}"));
+                return Some((format!("exit_direction_not_allowed: {to}"), false));
             }
         }
         None
     };
-    if let Some(reason) = dir_violation(entry_sign, exit_sign) {
+    if let Some((reason, blocked_entry)) = dir_violation(entry_sign, exit_sign) {
+        if let Some(body) = try_direction_detour(store, graph, from, to, vc, blocked_entry, depth) {
+            return FareResult::Ok(body);
+        }
         return FareResult::Err(reason);
     }
 
@@ -3043,7 +3188,10 @@ pub fn get_fare(store: &Store, graph: Option<&Graph>, from: &str, to: &str, vc: 
             }
         }
     }
-    if let Some(reason) = dir_violation(entry_sign, exit_sign) {
+    if let Some((reason, blocked_entry)) = dir_violation(entry_sign, exit_sign) {
+        if let Some(body) = try_direction_detour(store, graph, from, to, vc, blocked_entry, depth) {
+            return FareResult::Ok(body);
+        }
         return FareResult::Err(reason);
     }
     let mut etc_restricted = from_meta.map(|m| m.entry.as_deref()) == Some(Some("etc"))
