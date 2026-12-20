@@ -46,6 +46,17 @@ fn node_name(store: &Store, graph: Option<&Graph>, id: &str) -> String {
         .unwrap_or_else(|| id.to_string())
 }
 
+fn graph_dist_km(graph: Option<&Graph>, a: &str, b: &str) -> f64 {
+    // TS graphDistKm（2026-12-20）: 距離未登録 leg をグラフ最短距離で補完
+    if a == b {
+        return 0.0;
+    }
+    match graph.and_then(|g| g.shortest_path(a, b)) {
+        Some((dist, _)) => js_round(dist * 10.0) / 10.0,
+        None => 0.0,
+    }
+}
+
 pub fn formula_fare(segs: &[Segment], vc: VehicleClass, terminal: f64) -> FareSet {
     FareSet {
         normal: Some(
@@ -786,6 +797,7 @@ struct CompResult {
 
 fn kv_only_leg(
     store: &Store,
+    graph: Option<&Graph>,
     a: &str,
     b: &str,
     vc: VehicleClass,
@@ -814,7 +826,7 @@ fn kv_only_leg(
             midnight: pair.m,
             holiday: pair.h,
         },
-        dist: pair.d.unwrap_or(0.0),
+        dist: pair.d.unwrap_or_else(|| graph_dist_km(graph, a, b)),
         path: vec![a.to_string(), b.to_string()],
         steps: Vec::new(),
     })
@@ -1202,7 +1214,7 @@ fn compose_run(
                             midnight: pair.m,
                             holiday: pair.h,
                         },
-                        dist: pair.d.unwrap_or(0.0),
+                        dist: pair.d.unwrap_or_else(|| graph_dist_km(self.graph, u, v)),
                         path: vec![u.to_string(), v.to_string()],
                         steps: Vec::new(),
                     },
@@ -1216,7 +1228,7 @@ fn compose_run(
             let ru = ru.unwrap();
             if ru.starts_with("G:") {
                 if !self.allow_graph_legs {
-                    let leg = kv_only_leg(store, u, v, self.vc)?;
+                    let leg = kv_only_leg(store, self.graph, u, v, self.vc)?;
                     return Some(CompLeg::new(leg, u, v));
                 }
                 budget.evals += 1;
@@ -1236,7 +1248,7 @@ fn compose_run(
                             midnight: None,
                             holiday: None,
                         },
-                        dist: 0.0,
+                        dist: graph_dist_km(self.graph, u, v),
                         path: vec![u.to_string(), v.to_string()],
                         steps: Vec::new(),
                     },
@@ -1260,7 +1272,7 @@ fn compose_run(
                         midnight: pair.m,
                         holiday: pair.h,
                     },
-                    dist: pair.d.unwrap_or(0.0),
+                    dist: pair.d.unwrap_or_else(|| graph_dist_km(self.graph, u, v)),
                     path: vec![u.to_string(), v.to_string()],
                     steps: Vec::new(),
                 },
@@ -2266,7 +2278,7 @@ fn kv_price_path(
                             midnight: pair.m,
                             holiday: pair.h,
                         },
-                        dist: pair.d.unwrap_or(0.0),
+                        dist: pair.d.unwrap_or_else(|| graph_dist_km(graph, &a, &b)),
                         path: vec![a.clone(), b.clone()],
                         steps: Vec::new(),
                     },
@@ -2319,7 +2331,7 @@ fn kv_price_path(
                             midnight: None,
                             holiday: None,
                         },
-                        dist: 0.0,
+                        dist: graph_dist_km(graph, &a, &nodes_path[j + 1]),
                         path: nodes_path[i..j + 2].to_vec(),
                         steps: Vec::new(),
                     },
@@ -2942,51 +2954,62 @@ fn get_fare_inner(store: &Store, graph: Option<&Graph>, from: &str, to: &str, vc
 }
 
 /// FIX9 端点チェック付き公開エントリ（departure=null）
+/// 2026-12-20 TS同期: ord_group・経路パス方式の方向判定・exit_etc_dir
 pub fn get_fare(store: &Store, graph: Option<&Graph>, from: &str, to: &str, vc: VehicleClass) -> FareResult {
     if from == to {
         return get_fare_inner(store, graph, from, to, vc);
     }
-    let from_meta = store
-        .meta
-        .node_by_id
-        .get(from)
-        .map(|&i| &store.meta.nodes[i]);
-    let to_meta = store
-        .meta
-        .node_by_id
-        .get(to)
-        .map(|&i| &store.meta.nodes[i]);
+    let meta_of = |id: &str| {
+        store
+            .meta
+            .node_by_id
+            .get(id)
+            .map(|&i| &store.meta.nodes[i])
+    };
+    let from_meta = meta_of(from);
+    let to_meta = meta_of(to);
 
-    let mut travel_sign: Option<i64> = None;
-    if let (Some(fm), Some(tm)) = (from_meta, to_meta) {
-        if !fm.route.is_empty() && fm.route == tm.route {
-            if let (Some(fo), Some(to_ord)) = (fm.ord, tm.ord) {
-                let d = to_ord - fo;
-                travel_sign = Some(if d > 0.0 {
-                    1
-                } else if d < 0.0 {
-                    -1
-                } else {
-                    0
-                });
-            }
+    fn ord_sign(a: Option<&NodeMeta>, b: Option<&NodeMeta>) -> Option<i64> {
+        let (a, b) = (a?, b?);
+        if a.route.is_empty()
+            || a.route != b.route
+            || a.ord_group.as_deref().unwrap_or("") != b.ord_group.as_deref().unwrap_or("")
+        {
+            return None;
         }
+        let d = b.ord? - a.ord?;
+        Some(if d > 0.0 {
+            1
+        } else if d < 0.0 {
+            -1
+        } else {
+            0
+        })
     }
+    let mut entry_sign = ord_sign(from_meta, to_meta);
+    let mut exit_sign = entry_sign;
+
     if from_meta.map(|m| m.entry.as_deref()) == Some(Some("no")) {
         return FareResult::Err(format!("entry_not_allowed: {from}"));
     }
     if to_meta.map(|m| m.exit.as_deref()) == Some(Some("no")) {
         return FareResult::Err(format!("exit_not_allowed: {to}"));
     }
-    if let (Some(dir), Some(sign)) = (from_meta.and_then(|m| m.entry_dir), travel_sign) {
-        if sign != 0 && sign as f64 != dir {
-            return FareResult::Err(format!("entry_direction_not_allowed: {from}"));
+    let dir_violation = |entry_sign: Option<i64>, exit_sign: Option<i64>| -> Option<String> {
+        if let (Some(dir), Some(sign)) = (from_meta.and_then(|m| m.entry_dir), entry_sign) {
+            if sign != 0 && sign as f64 != dir {
+                return Some(format!("entry_direction_not_allowed: {from}"));
+            }
         }
-    }
-    if let (Some(dir), Some(sign)) = (to_meta.and_then(|m| m.exit_dir), travel_sign) {
-        if sign != 0 && sign as f64 != dir {
-            return FareResult::Err(format!("exit_direction_not_allowed: {to}"));
+        if let (Some(dir), Some(sign)) = (to_meta.and_then(|m| m.exit_dir), exit_sign) {
+            if sign != 0 && sign as f64 != dir {
+                return Some(format!("exit_direction_not_allowed: {to}"));
+            }
         }
+        None
+    };
+    if let Some(reason) = dir_violation(entry_sign, exit_sign) {
+        return FareResult::Err(reason);
     }
 
     let result = get_fare_inner(store, graph, from, to, vc);
@@ -2994,11 +3017,45 @@ pub fn get_fare(store: &Store, graph: Option<&Graph>, from: &str, to: &str, vc: 
         FareResult::Ok(b) => b,
         err => return err,
     };
+    // パスから端点方向を補完（路線跨ぎでも実方向で判定する）
+    if entry_sign.is_none() || exit_sign.is_none() {
+        let passed: Vec<Option<&NodeMeta>> =
+            body.passed.iter().map(|(id, _)| meta_of(id)).collect();
+        if entry_sign.is_none() {
+            for n in passed.iter().skip(1) {
+                if let Some(sign) = ord_sign(from_meta, *n) {
+                    if sign != 0 {
+                        entry_sign = Some(sign);
+                        break;
+                    }
+                }
+            }
+        }
+        if exit_sign.is_none() {
+            let upto = passed.len().saturating_sub(1);
+            for n in passed[..upto].iter().rev() {
+                if let Some(sign) = ord_sign(*n, to_meta) {
+                    if sign != 0 {
+                        exit_sign = Some(sign);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(reason) = dir_violation(entry_sign, exit_sign) {
+        return FareResult::Err(reason);
+    }
     let mut etc_restricted = from_meta.map(|m| m.entry.as_deref()) == Some(Some("etc"))
         || to_meta.map(|m| m.exit.as_deref()) == Some(Some("etc"));
     if !etc_restricted {
         if let Some(dir) = from_meta.and_then(|m| m.entry_etc_dir) {
-            etc_restricted = travel_sign.is_none() || travel_sign.unwrap() as f64 == dir;
+            etc_restricted = entry_sign.is_none() || entry_sign.unwrap() as f64 == dir;
+        }
+    }
+    if !etc_restricted {
+        if let Some(dir) = to_meta.and_then(|m| m.exit_etc_dir) {
+            etc_restricted = exit_sign.is_none() || exit_sign.unwrap() as f64 == dir;
         }
     }
     if etc_restricted {
@@ -3014,7 +3071,6 @@ pub fn get_fare(store: &Store, graph: Option<&Graph>, from: &str, to: &str, vc: 
     }
     FareResult::Ok(body)
 }
-
 pub fn to_class_result(result: FareResult) -> crate::shard::ClassResult {
     match result {
         FareResult::Err(reason) => crate::shard::ClassResult::Err { reason },

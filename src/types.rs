@@ -167,6 +167,8 @@ pub struct NodeMeta {
     pub entry_dir: Option<f64>,
     pub exit_dir: Option<f64>,
     pub entry_etc_dir: Option<f64>,
+    pub exit_etc_dir: Option<f64>,
+    pub ord_group: Option<String>,
     pub ord: Option<f64>,
 }
 

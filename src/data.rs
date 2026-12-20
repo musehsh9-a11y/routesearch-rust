@@ -90,6 +90,8 @@ fn parse_nodes(v: &Value) -> Vec<NodeMeta> {
                 entry_dir: opt_f(&n["entry_dir"]),
                 exit_dir: opt_f(&n["exit_dir"]),
                 entry_etc_dir: opt_f(&n["entry_etc_dir"]),
+                exit_etc_dir: opt_f(&n["exit_etc_dir"]),
+                ord_group: opt_s(&n["ord_group"]),
                 ord: opt_f(&n["ord"]),
             });
         }
