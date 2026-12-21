@@ -10,6 +10,7 @@ mod engine;
 mod fare;
 mod fixed;
 mod graph;
+mod route_names;
 mod shard;
 mod types;
 
@@ -26,7 +27,7 @@ use types::VEHICLE_CLASSES;
 
 // エンジン版。計算結果に影響し得る変更を入れたら必ず上げること。
 // manifest に記録され、再開判定で照合される（旧版の結果を再利用しない）。
-const ENGINE_VERSION: &str = "rsfare-2";
+const ENGINE_VERSION: &str = "rsfare-3";
 
 fn parse_args(args: &[String]) -> (Vec<String>, HashMap<String, String>, HashSet<String>) {
     let mut positional = Vec::new();
@@ -82,6 +83,15 @@ fn collect_extra_strings(store: &Store) -> Vec<String> {
             set.insert(g.company.clone());
         }
     }
+    // breakdown の route_name は名称表（route_names）で解決され、表に無い
+    // 路線は「有料道路」、両端路線不明時は route_id "TOLL_ROAD" になるため、
+    // 名称表のキー/値とこの2文字列も文字列テーブルに含める。
+    for (id, name) in crate::route_names::ROUTE_NAMES {
+        set.insert(id.to_string());
+        set.insert(name.to_string());
+    }
+    set.insert("有料道路".to_string());
+    set.insert("TOLL_ROAD".to_string());
     let mut out: Vec<String> = set.into_iter().collect();
     out.sort();
     out

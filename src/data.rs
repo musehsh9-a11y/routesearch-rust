@@ -50,13 +50,99 @@ pub struct Statics {
     pub id: u64,
 }
 
+/// breakdown 用の路線情報（TS fare.ts routeInfo 相当。TS は Meta ごとに
+/// メモ化、Rust はロード時に一度だけ構築する）。
+pub struct RouteInfo {
+    /// route_id -> nodes/fixed 由来の名称（名称表に無い場合のフォールバック）
+    pub name_by_route: HashMap<String, String>,
+    /// route_id -> 正規会社。ノード路線は先頭ノードの会社、ネットワークID
+    /// （SHUTOKO 等）は構成ノードの会社多数決
+    pub company_by_route: HashMap<String, String>,
+    /// ノードID -> 所属ペアネットワークID列（pair_networks 記載順）
+    pub pair_nets_by_node: HashMap<String, Vec<String>>,
+    /// ペアネットワークID -> 構成ノード数（共有ネット選択の特異性判定用）
+    pub pair_net_size: HashMap<String, usize>,
+}
+
+fn build_route_info(nodes: &[NodeMeta], node_by_id: &HashMap<String, usize>, fixed: &Option<FixedData>) -> RouteInfo {
+    let mut name_by_route: HashMap<String, String> = HashMap::new();
+    let mut company_by_route: HashMap<String, String> = HashMap::new();
+    for n in nodes {
+        if n.route.is_empty() {
+            continue;
+        }
+        name_by_route.entry(n.route.clone()).or_insert_with(|| n.route_name.clone());
+        company_by_route.entry(n.route.clone()).or_insert_with(|| n.company.clone());
+    }
+    let mut pair_nets_by_node: HashMap<String, Vec<String>> = HashMap::new();
+    let mut pair_net_size: HashMap<String, usize> = HashMap::new();
+    if let Some(fixed) = fixed {
+        // TS memberCompany: 構成ノード順に数え、同数は先出を優先（Map 挿入順）
+        let member_company = |members: &[String]| -> Option<String> {
+            let mut counts: IndexMap<&str, usize> = IndexMap::new();
+            for id in members {
+                if let Some(&i) = node_by_id.get(id) {
+                    let c = nodes[i].company.as_str();
+                    if !c.is_empty() {
+                        *counts.entry(c).or_insert(0) += 1;
+                    }
+                }
+            }
+            let mut best: Option<&str> = None;
+            let mut best_n = 0usize;
+            for (c, n) in &counts {
+                if *n > best_n {
+                    best = Some(c);
+                    best_n = *n;
+                }
+            }
+            best.map(|c| c.to_string())
+        };
+        if let Some(pair_networks) = &fixed.pair_networks {
+            for (net, info) in pair_networks {
+                name_by_route.entry(net.clone()).or_insert_with(|| info.name.clone());
+                // ノード路線でもあるID（BANTAN 等）は路線側の会社を優先する
+                if !company_by_route.contains_key(net) {
+                    if let Some(c) = member_company(&info.nodes) {
+                        company_by_route.insert(net.clone(), c);
+                    }
+                }
+                pair_net_size.insert(net.clone(), info.nodes.len());
+                for id in &info.nodes {
+                    pair_nets_by_node.entry(id.clone()).or_default().push(net.clone());
+                }
+            }
+        }
+        let mut flat_members: IndexMap<&str, Vec<String>> = IndexMap::new();
+        for (node, net) in &fixed.node_network {
+            flat_members.entry(net.as_str()).or_default().push(node.clone());
+        }
+        for (net, info) in &fixed.networks {
+            name_by_route.entry(net.clone()).or_insert_with(|| info.name.clone());
+            if !company_by_route.contains_key(net) {
+                let empty: Vec<String> = Vec::new();
+                let members = flat_members.get(net.as_str()).unwrap_or(&empty);
+                if let Some(c) = member_company(members) {
+                    company_by_route.insert(net.clone(), c);
+                }
+            }
+        }
+    }
+    RouteInfo {
+        name_by_route,
+        company_by_route,
+        pair_nets_by_node,
+        pair_net_size,
+    }
+}
+
 pub struct Store {
     pub meta: Meta,
     pub graph: Option<Graph>,
     pub pairs: PairTable,
     pub statics: Statics,
-    /// buildBreakdown 用: route -> 最初に一致するノード（route_name, company）
-    pub first_node_by_route: HashMap<String, (String, String)>,
+    /// breakdown 用路線情報（TS routeInfo 相当）
+    pub route_info: RouteInfo,
     /// 代理コスト重み（車種別、Graph.weights_for の結果）
     pub proxy_weights: Option<[Vec<f64>; 5]>,
 }
@@ -399,10 +485,23 @@ pub fn load_store(data_dir: &Path) -> Result<Store, String> {
                 if let Some(tos) = tos.as_object() {
                     for (to, classes) in tos {
                         let mut entry = [None; 5];
+                        let mut all_d: Option<f64> = None;
                         if let Some(classes) = classes.as_object() {
                             for (cls, val) in classes {
-                                if let Some(vc) = VehicleClass::from_name(cls) {
+                                if cls == "all" {
+                                    // 車種共通エントリ（距離 d のみ）。車種別に
+                                    // d が無い場合のフォールバックとして使う
+                                    // （TS getPairFare と同一。料金は変えない）。
+                                    all_d = opt_f(&val["d"]);
+                                } else if let Some(vc) = VehicleClass::from_name(cls) {
                                     entry[vc.idx()] = Some(parse_pair_entry(val));
+                                }
+                            }
+                        }
+                        if let Some(d) = all_d {
+                            for e in entry.iter_mut().flatten() {
+                                if e.d.is_none() {
+                                    e.d = Some(d);
                                 }
                             }
                         }
@@ -416,14 +515,9 @@ pub fn load_store(data_dir: &Path) -> Result<Store, String> {
     }
 
     let graph = graph_data.as_ref().map(|g| Graph::new(g));
-    let mut first_node_by_route: HashMap<String, (String, String)> = HashMap::new();
-    for n in &nodes {
-        first_node_by_route
-            .entry(n.route.clone())
-            .or_insert_with(|| (n.route_name.clone(), n.company.clone()));
-    }
 
     let statics = build_statics(&fixed, graph.as_ref());
+    let route_info = build_route_info(&nodes, &node_by_id, &fixed);
     Ok(Store {
         statics,
         meta: Meta {
@@ -436,7 +530,7 @@ pub fn load_store(data_dir: &Path) -> Result<Store, String> {
         },
         graph,
         pairs: PairTable { outs, index },
-        first_node_by_route,
+        route_info,
         proxy_weights: None,
     })
 }

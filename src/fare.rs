@@ -493,70 +493,299 @@ pub fn composed_route_fare(
     out
 }
 
+// breakdown（内訳）の不変条件（2026-12-21 .63 全数走査の異常対応、TS 同一）:
+//   - 回答あり（自ペア除く）は breakdown 非空
+//     （published/flat/ETC制限で空にしない。通過 steps から合成する）
+//   - fare_share 合計 = 基準料金（normal、無ければ etc/midnight/holiday）
+//   - route_name は名称表（route_names）で解決し、内部IDを出さない
+//   - company_id は路線（ネットワーク）の正規会社
+//     （leg 起点ノードの会社を流用しない）
+//   - 同一 route_id は1行に集約する（km/fare_share 合算、順序は初出位置）
+// fare_share は按分推定であり、料金そのもの（fares）は一切変えない。
+
+/// route_name の解決: 名称表 -> nodes/fixed の名称 -> 「有料道路」。
+/// 内部IDをそのまま表示名にしない（表に無い route_id は route-names.ts /
+/// route_names.rs へ公式名称を追加するのが本筋で、最後の砦は汎用名）。
+fn route_name_for(store: &Store, route_id: &str) -> String {
+    if let Some(name) = crate::route_names::route_name(route_id) {
+        return name.to_string();
+    }
+    store
+        .route_info
+        .name_by_route
+        .get(route_id)
+        .cloned()
+        .unwrap_or_else(|| "有料道路".to_string())
+}
+
+/// company_id の解決: 路線（ネットワーク）の正規会社。解決できない
+/// 場合のみ端点ノードの会社へフォールバックする。
+fn company_for_route(store: &Store, route_id: &str, fallback_node_id: Option<&str>) -> String {
+    if let Some(c) = store.route_info.company_by_route.get(route_id) {
+        return c.clone();
+    }
+    fallback_node_id
+        .and_then(|id| store.meta.node_by_id.get(id))
+        .map(|&i| store.meta.nodes[i].company.clone())
+        .unwrap_or_default()
+}
+
+fn breakdown_row(
+    store: &Store,
+    route_id: &str,
+    km: f64,
+    fare_share: f64,
+    fallback_node_id: Option<&str>,
+) -> BreakdownRow {
+    BreakdownRow {
+        route_id: route_id.to_string(),
+        route_name: route_name_for(store, route_id),
+        company_id: company_for_route(store, route_id, fallback_node_id),
+        km: js_round(km * 10.0) / 10.0,
+        fare_share,
+    }
+}
+
+/// steps（通過セグメント）から内訳を合成する。fare は基準料金
+/// （通常は normal、ETC のみの回答では etc）で、fare_share は
+/// V（Σkm×単価）比の按分推定。合計は fare に一致させる。
 fn build_breakdown(
     store: &Store,
     steps: &[Step],
-    normal_fare: f64,
+    fare: f64,
     vc: VehicleClass,
 ) -> Vec<BreakdownRow> {
     let mut by_route: IndexMap<String, (f64, f64)> = IndexMap::new();
     for s in steps {
+        // 路線名なし step（同一施設リンク等）は表示行にしない。
+        // 料金配分は残りの行へ按分される。
+        if s.route.is_empty() {
+            continue;
+        }
         let cur = by_route.entry(s.route.to_string()).or_insert((0.0, 0.0));
         cur.0 += s.km;
         cur.1 += s.km * rate(s.cls, vc, false);
     }
     let total_v: f64 = by_route.values().map(|r| r.1).sum();
-    struct Row {
-        route_id: String,
-        route_name: String,
-        company_id: String,
-        km: f64,
-        fare_share: f64,
-        v: f64,
-    }
-    let mut rows: Vec<Row> = by_route
+    let mut rows: Vec<(BreakdownRow, f64)> = by_route
         .iter()
         .map(|(route_id, r)| {
-            let (route_name, company) = store
-                .first_node_by_route
-                .get(route_id)
-                .cloned()
-                .unwrap_or_else(|| (route_id.clone(), String::new()));
-            Row {
-                route_id: route_id.clone(),
-                route_name,
-                company_id: company,
-                km: js_round(r.0 * 10.0) / 10.0,
-                fare_share: if total_v > 0.0 {
-                    round10(normal_fare * r.1 / total_v)
-                } else {
-                    0.0
-                },
-                v: r.1,
-            }
+            (
+                breakdown_row(
+                    store,
+                    route_id,
+                    r.0,
+                    if total_v > 0.0 {
+                        round10(fare * r.1 / total_v)
+                    } else {
+                        0.0
+                    },
+                    None,
+                ),
+                r.1,
+            )
         })
         .collect();
-    if !rows.is_empty() && total_v > 0.0 {
-        let diff = normal_fare - rows.iter().map(|r| r.fare_share).sum::<f64>();
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    if total_v > 0.0 {
+        // 端数は最大シェアに寄せて合計を基準料金に一致させる
+        let diff = fare - rows.iter().map(|(r, _)| r.fare_share).sum::<f64>();
         if diff != 0.0 {
             let mut max_idx = 0usize;
             for i in 1..rows.len() {
-                if rows[i].v > rows[max_idx].v {
+                if rows[i].1 > rows[max_idx].1 {
+                    max_idx = i;
+                }
+            }
+            rows[max_idx].0.fare_share += diff;
+        }
+    } else {
+        // 距離0の step のみ（定額区間等）で按分根拠が無い場合は、
+        // 全額を先頭行に寄せて合計を基準料金に一致させる。
+        rows[0].0.fare_share = fare;
+    }
+    rows.into_iter().map(|(r, _)| r).collect()
+}
+
+/// 両端が属する共有ネットワーク（定額/ペア料金）のID。
+/// steps が無い区間の内訳行をネットワーク単位で作るために使う。
+/// 複数候補では端点路線と一致するもの、次に構成ノードの少ない
+/// （特異な）ものを優先する。
+fn shared_network_id(store: &Store, from: &str, to: &str) -> Option<String> {
+    let fixed = store.meta.fixed.as_ref()?;
+    let info = &store.route_info;
+    let mut candidates: Vec<(String, usize)> = Vec::new();
+    if let Some(net_from) = fixed.node_network.get(from) {
+        if fixed.node_network.get(to) == Some(net_from) {
+            candidates.push((net_from.clone(), 0));
+        }
+    }
+    let nets_to: HashSet<&str> = info
+        .pair_nets_by_node
+        .get(to)
+        .map(|v| v.iter().map(|s| s.as_str()).collect())
+        .unwrap_or_default();
+    if let Some(nets_from) = info.pair_nets_by_node.get(from) {
+        for net in nets_from {
+            if nets_to.contains(net.as_str()) {
+                candidates.push((
+                    net.clone(),
+                    info.pair_net_size.get(net).copied().unwrap_or(0),
+                ));
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    let route_of = |id: &str| {
+        store
+            .meta
+            .node_by_id
+            .get(id)
+            .map(|&i| store.meta.nodes[i].route.as_str())
+    };
+    let route_from = route_of(from);
+    let route_to = route_of(to);
+    let rank = |id: &str| {
+        if Some(id) == route_from || Some(id) == route_to {
+            0
+        } else {
+            1
+        }
+    };
+    candidates.sort_by(|x, y| {
+        rank(&x.0)
+            .cmp(&rank(&y.0))
+            .then(x.1.cmp(&y.1))
+            .then(x.0.cmp(&y.0))
+    });
+    Some(candidates.into_iter().next().unwrap().0)
+}
+
+/// 1区間（leg / 公表ペア / 定額区間）の内訳行を作る。
+/// steps があれば steps から合成し、無ければ共有ネットワーク行、
+/// それも無ければ両端路線の行で代表させる。どの経路でも
+/// fare_share 合計は fare に一致する。按分根拠が無い場合
+/// （両端が別路線で steps・共有ネットとも無い）のみ両端路線へ
+/// 均等配分する推定になる。
+fn breakdown_for_leg(
+    store: &Store,
+    graph: Option<&Graph>,
+    from: &str,
+    to: &str,
+    fare: f64,
+    dist_km: f64,
+    vc: VehicleClass,
+    steps: Option<&[Step]>,
+) -> Vec<BreakdownRow> {
+    let net = shared_network_id(store, from, to);
+    // 共有ネットワークが端点路線そのもの（BANTAN・DEJIMA・
+    // NIKKO_UTSUNOMIYA 等のペア料金ネットワーク）の場合、料金は
+    // そのネットワークの公表料金であり、最短路 steps（接続先の他路線を
+    // 経由するグラフ経路）へ帰属させると誤表示になるため
+    // ネットワーク行を優先する。接続点ノード同士が偶然同じネットに
+    // 属するだけの場合は steps を優先する。
+    if let Some(net) = &net {
+        if net == &node_ref(store, graph, from).1 || net == &node_ref(store, graph, to).1 {
+            return vec![breakdown_row(store, net, dist_km, fare, Some(from))];
+        }
+    }
+    if let Some(steps) = steps {
+        if !steps.is_empty() {
+            let rows = build_breakdown(store, steps, fare, vc);
+            if !rows.is_empty() {
+                return rows;
+            }
+        }
+    }
+    if let Some(net) = &net {
+        return vec![breakdown_row(store, net, dist_km, fare, Some(from))];
+    }
+    let mut routes: Vec<String> = Vec::new();
+    for id in [from, to] {
+        let r = node_ref(store, graph, id).1;
+        if !r.is_empty() && !routes.contains(&r) {
+            routes.push(r);
+        }
+    }
+    if routes.len() == 1 {
+        return vec![breakdown_row(store, &routes[0], dist_km, fare, Some(from))];
+    }
+    if routes.len() == 2 {
+        let share1 = round10(fare / 2.0);
+        let km1 = js_round(dist_km * 5.0) / 10.0;
+        return vec![
+            breakdown_row(store, &routes[0], km1, share1, Some(from)),
+            breakdown_row(store, &routes[1], dist_km - km1, fare - share1, Some(to)),
+        ];
+    }
+    // 両端とも路線不明（データ欠落時の最後の砦）。表示名は汎用名になる。
+    vec![breakdown_row(store, "TOLL_ROAD", dist_km, fare, Some(from))]
+}
+
+/// 同一 route_id の行を集約する（km/fare_share 合算、順序は初出位置）。
+/// leg ごとに build_breakdown するため同一路線が複数行に割れる問題の是正。
+fn aggregate_breakdown(rows: Vec<BreakdownRow>) -> Vec<BreakdownRow> {
+    let mut out: Vec<BreakdownRow> = Vec::new();
+    let mut index_by_id: HashMap<String, usize> = HashMap::new();
+    for row in rows {
+        if let Some(&i) = index_by_id.get(&row.route_id) {
+            out[i].km = js_round((out[i].km + row.km) * 10.0) / 10.0;
+            out[i].fare_share += row.fare_share;
+        } else {
+            index_by_id.insert(row.route_id.clone(), out.len());
+            out.push(row);
+        }
+    }
+    out
+}
+
+/// fare_share 合計を基準料金に一致させる最終ガード。
+/// 構築側（build_breakdown / breakdown_for_leg / leg 合算）で一致させるのが
+/// 本筋で、ここは ETC 制限で normal を抑制した場合の etc 基準への
+/// 比例再配分と、万一 leg 行が欠けた場合の合計不変条件の担保に使う。
+/// 合計が既に一致していれば行には一切触れない。
+fn reconcile_breakdown(mut rows: Vec<BreakdownRow>, basis: Option<f64>) -> Vec<BreakdownRow> {
+    let basis = match basis {
+        Some(b) if !rows.is_empty() => b,
+        _ => return rows,
+    };
+    let sum: f64 = rows.iter().map(|r| r.fare_share).sum();
+    if sum == basis {
+        return rows;
+    }
+    if basis > 0.0 && sum > 0.0 {
+        for r in &mut rows {
+            r.fare_share = round10(r.fare_share * basis / sum);
+        }
+        let diff = basis - rows.iter().map(|r| r.fare_share).sum::<f64>();
+        if diff != 0.0 {
+            let mut max_idx = 0usize;
+            for i in 1..rows.len() {
+                if rows[i].fare_share > rows[max_idx].fare_share {
                     max_idx = i;
                 }
             }
             rows[max_idx].fare_share += diff;
         }
+    } else if basis > 0.0 {
+        // 全行 fare_share=0（無料区間行のみ等）: 最大 km の行に全額を寄せる
+        let mut max_idx = 0usize;
+        for i in 1..rows.len() {
+            if rows[i].km > rows[max_idx].km {
+                max_idx = i;
+            }
+        }
+        rows[max_idx].fare_share = basis;
+    } else {
+        for r in &mut rows {
+            r.fare_share = 0.0;
+        }
     }
-    rows.into_iter()
-        .map(|r| BreakdownRow {
-            route_id: r.route_id,
-            route_name: r.route_name,
-            company_id: r.company_id,
-            km: r.km,
-            fare_share: r.fare_share,
-        })
-        .collect()
+    rows
 }
 
 #[derive(Clone)]
@@ -2521,65 +2750,44 @@ fn kv_state_next(
 
 fn comp_to_body(store: &Store, graph: Option<&Graph>, comp: CompResult, vc: VehicleClass) -> FareBody {
     let basis_normal = comp.fares.normal.is_some();
-    let fixed = store.meta.fixed.as_ref();
     let mut breakdown: Vec<BreakdownRow> = Vec::new();
     for leg in &comp.legs {
-        if leg.portal {
-            continue;
-        }
         let share = if basis_normal {
             leg.leg.fares.normal
         } else {
             leg.leg.fares.etc
-        };
-        let share = match share {
-            Some(s) => s,
-            None => continue,
-        };
+        }
+        .unwrap_or(0.0);
+        if leg.portal {
+            // ポータル leg は0円の接続点で表示行は作らない。ただし料金を
+            // 持つ場合は内訳から落とさず行に含める（合計不変条件のため）。
+            if share != 0.0 {
+                breakdown.extend(breakdown_for_leg(
+                    store, graph, &leg.from, &leg.to, share, leg.leg.dist, vc, None,
+                ));
+            }
+            continue;
+        }
         if let Some(flat_net) = &leg.flat_net {
-            breakdown.push(BreakdownRow {
-                route_id: flat_net.clone(),
-                route_name: fixed
-                    .and_then(|f| f.networks.get(flat_net))
-                    .map(|n| n.name.clone())
-                    .unwrap_or_else(|| flat_net.clone()),
-                company_id: store
-                    .meta
-                    .node_by_id
-                    .get(&leg.from)
-                    .map(|&i| store.meta.nodes[i].company.clone())
-                    .unwrap_or_default(),
-                km: 0.0,
-                fare_share: share,
-            });
+            breakdown.push(breakdown_row(store, flat_net, leg.leg.dist, share, Some(&leg.from)));
         } else if let Some(pair_net) = &leg.pair_net {
-            breakdown.push(BreakdownRow {
-                route_id: pair_net.clone(),
-                route_name: fixed
-                    .and_then(|f| f.pair_networks.as_ref())
-                    .and_then(|pn| pn.get(pair_net))
-                    .map(|n| n.name.clone())
-                    .unwrap_or_else(|| pair_net.clone()),
-                company_id: store
-                    .meta
-                    .node_by_id
-                    .get(&leg.from)
-                    .map(|&i| store.meta.nodes[i].company.clone())
-                    .unwrap_or_default(),
-                km: leg.leg.dist,
-                fare_share: share,
-            });
-        } else if !leg.leg.steps.is_empty() {
-            breakdown.extend(build_breakdown(store, &leg.leg.steps, share, vc));
-        } else if share > 0.0 {
-            let (_, route, company) = node_ref(store, graph, &leg.to);
-            breakdown.push(BreakdownRow {
-                route_id: route.clone(),
-                route_name: route,
-                company_id: company,
-                km: leg.leg.dist,
-                fare_share: share,
-            });
+            // company_id は路線（ネットワーク）の正規会社。leg 起点ノードの
+            // 会社を流用すると接続先他社（NEXCO 等）になって不一致になる。
+            breakdown.push(breakdown_row(store, pair_net, leg.leg.dist, share, Some(&leg.from)));
+        } else {
+            // steps がある leg は steps から、無い leg（KV 公表ペア等）は
+            // 共有ネットワーク/両端路線の行で代表させる。料金0の leg も
+            // km を内訳に残すため行を落とさない。
+            breakdown.extend(breakdown_for_leg(
+                store,
+                graph,
+                &leg.from,
+                &leg.to,
+                share,
+                leg.leg.dist,
+                vc,
+                Some(&leg.leg.steps),
+            ));
         }
     }
     FareBody {
@@ -2660,14 +2868,21 @@ fn get_fare_inner(store: &Store, graph: Option<&Graph>, from: &str, to: &str, vc
                 (from.to_string(), node_name(store, graph, from)),
                 (to.to_string(), node_name(store, graph, to)),
             ];
+            let mut steps: Vec<Step> = Vec::new();
             if let Some(g) = graph {
                 if let Some((_, sp_path)) = g.shortest_path(from, to) {
                     passed = sp_path
                         .iter()
                         .map(|id| (id.clone(), node_name(store, graph, id)))
                         .collect();
+                    steps = g.path_steps(&sp_path);
                 }
             }
+            // 内訳は通過 steps から合成する（従来は空で、表示側が空ラベル行を
+            // 作る原因になっていた。例: 東京→御殿場）。steps が無い公表ペア
+            // （ペアネットワーク等）は共有ネットワーク/両端路線の行で代表させる。
+            // 基準料金は normal、ETC のみの公表ペアでは etc（以下同様）。
+            let basis = pair.n.or(pair.e).or(pair.m).or(pair.h).unwrap_or(0.0);
             return FareResult::Ok(FareBody {
                 source: "published",
                 distance_km: pair.d,
@@ -2677,7 +2892,16 @@ fn get_fare_inner(store: &Store, graph: Option<&Graph>, from: &str, to: &str, vc
                     midnight: pair.m,
                     holiday: pair.h,
                 },
-                breakdown: Vec::new(),
+                breakdown: breakdown_for_leg(
+                    store,
+                    graph,
+                    from,
+                    to,
+                    basis,
+                    pair.d.unwrap_or(0.0),
+                    vc,
+                    Some(&steps),
+                ),
                 passed,
             });
         }
@@ -2693,7 +2917,18 @@ fn get_fare_inner(store: &Store, graph: Option<&Graph>, from: &str, to: &str, vc
                         midnight: None,
                         holiday: None,
                     },
-                    breakdown: Vec::new(),
+                    // ETC 基準で内訳を合成する（passed は方向判定に影響するため
+                    // 従来どおり両端のみとし、steps では補完しない）。
+                    breakdown: breakdown_for_leg(
+                        store,
+                        graph,
+                        from,
+                        to,
+                        uturn,
+                        pair.d.unwrap_or(0.0),
+                        vc,
+                        None,
+                    ),
                     passed: vec![
                         (from.to_string(), node_name(store, graph, from)),
                         (to.to_string(), node_name(store, graph, to)),
@@ -2735,7 +2970,17 @@ fn get_fare_inner(store: &Store, graph: Option<&Graph>, from: &str, to: &str, vc
                                 midnight: None,
                                 holiday: None,
                             },
-                            breakdown: Vec::new(),
+                            // 定額ネットワーク行として内訳を作る（従来は空）。
+                            breakdown: breakdown_for_leg(
+                                store,
+                                graph,
+                                from,
+                                to,
+                                fare,
+                                distance.unwrap_or(0.0),
+                                vc,
+                                None,
+                            ),
                             passed,
                         });
                     }
@@ -2820,47 +3065,26 @@ fn get_fare_inner(store: &Store, graph: Option<&Graph>, from: &str, to: &str, vc
                         };
                         let mut breakdown: Vec<BreakdownRow> = Vec::new();
                         if let (Some(ff), Some(nf)) = (flat_from, &net_from) {
-                            breakdown.push(BreakdownRow {
-                                route_id: nf.clone(),
-                                route_name: fixed
-                                    .networks
-                                    .get(nf)
-                                    .map(|n| n.name.clone())
-                                    .unwrap_or_else(|| nf.clone()),
-                                company_id: store
-                                    .meta
-                                    .node_by_id
-                                    .get(from)
-                                    .map(|&i| store.meta.nodes[i].company.clone())
-                                    .unwrap_or_default(),
-                                km: 0.0,
-                                fare_share: ff,
-                            });
+                            breakdown.push(breakdown_row(store, nf, 0.0, ff, Some(from)));
                         }
-                        if !leg.steps.is_empty() {
-                            if let Some(ln) = leg.fares.normal {
-                                if ln > 0.0 {
-                                    breakdown.extend(build_breakdown(store, &leg.steps, ln, vc));
-                                }
-                            }
+                        // leg の内訳: steps が無い公表ペア leg や通常料金0の leg でも
+                        // 行を落とさない（従来は leg 料金分が内訳合計から欠けた）。
+                        if let Some(ln) = leg.fares.normal {
+                            let leg_from = leg.path.first().cloned().unwrap_or_default();
+                            let leg_to = leg.path.last().cloned().unwrap_or_default();
+                            breakdown.extend(breakdown_for_leg(
+                                store,
+                                graph,
+                                &leg_from,
+                                &leg_to,
+                                ln,
+                                leg.dist,
+                                vc,
+                                Some(&leg.steps),
+                            ));
                         }
                         if let (Some(ft), Some(nt)) = (flat_to, &net_to) {
-                            breakdown.push(BreakdownRow {
-                                route_id: nt.clone(),
-                                route_name: fixed
-                                    .networks
-                                    .get(nt)
-                                    .map(|n| n.name.clone())
-                                    .unwrap_or_else(|| nt.clone()),
-                                company_id: store
-                                    .meta
-                                    .node_by_id
-                                    .get(to)
-                                    .map(|&i| store.meta.nodes[i].company.clone())
-                                    .unwrap_or_default(),
-                                km: 0.0,
-                                fare_share: ft,
-                            });
+                            breakdown.push(breakdown_row(store, nt, 0.0, ft, Some(to)));
                         }
                         let mut passed_ids: Vec<String> = vec![from.to_string()];
                         for id in &leg.path {
@@ -2921,7 +3145,16 @@ fn get_fare_inner(store: &Store, graph: Option<&Graph>, from: &str, to: &str, vc
                     source: "computed",
                     distance_km: Some(leg.dist),
                     fares: leg.fares,
-                    breakdown: build_breakdown(store, &leg.steps, normal, vc),
+                    breakdown: breakdown_for_leg(
+                        store,
+                        graph,
+                        from,
+                        to,
+                        normal,
+                        leg.dist,
+                        vc,
+                        Some(&leg.steps),
+                    ),
                     passed: leg
                         .path
                         .iter()
@@ -3040,11 +3273,11 @@ fn try_direction_detour(
     // 候補は JCT/双子優先・近い順。最初に成立した迂回を返す
     // （全候補評価は事前計算を重くするため）。
     for (cand, _, _) in candidates.iter().take(6) {
-        let leg1 = match get_fare_depth(store, graph, from, cand, vc, depth + 1) {
+        let leg1 = match get_fare_wrapper(store, graph, from, cand, vc, depth + 1) {
             FareResult::Ok(b) => b,
             FareResult::Err(_) => continue,
         };
-        let leg2 = match get_fare_depth(store, graph, cand, to, vc, depth + 1) {
+        let leg2 = match get_fare_wrapper(store, graph, cand, to, vc, depth + 1) {
             FareResult::Ok(b) => b,
             FareResult::Err(_) => continue,
         };
@@ -3057,18 +3290,13 @@ fn try_direction_detour(
         if fares.normal.is_none() && fares.etc.is_none() {
             continue;
         }
-        let mut breakdown: Vec<BreakdownRow> = Vec::new();
-        for row in leg1.breakdown.iter().chain(leg2.breakdown.iter()) {
-            if let Some(hit) = breakdown
-                .iter_mut()
-                .find(|r| r.route_id == row.route_id && r.company_id == row.company_id)
-            {
-                hit.km += row.km;
-                hit.fare_share += row.fare_share;
-            } else {
-                breakdown.push(row.clone());
-            }
-        }
+        let breakdown = aggregate_breakdown(
+            leg1.breakdown
+                .iter()
+                .chain(leg2.breakdown.iter())
+                .cloned()
+                .collect(),
+        );
         let mut passed = leg1.passed.clone();
         for p in &leg2.passed {
             if passed.last().map(|l| &l.0) == Some(&p.0) {
@@ -3091,12 +3319,53 @@ fn try_direction_detour(
 }
 
 pub fn get_fare(store: &Store, graph: Option<&Graph>, from: &str, to: &str, vc: VehicleClass) -> FareResult {
-    get_fare_depth(store, graph, from, to, vc, 0)
+    get_fare_wrapper(store, graph, from, to, vc, 0)
 }
 
-/// FIX9 端点チェック付き公開エントリ（departure=null）
+/// 公開エントリ。端点チェック付き計算（get_fare_checked）の結果に
+/// breakdown の不変条件を最終適用する（TS getFare と同一）:
+///   - 同一 route_id 行の集約（leg 単位生成・迂回合成で割れた行の統合）
+///   - 回答あり（自ペア除く）で breakdown が空なら両端から合成
+///   - fare_share 合計を基準料金（normal、無ければ etc/midnight/holiday）
+///     に一致させる
+/// fares / distance_km / passed / source には一切触れない。
+/// 迂回合成の leg もこの入口を通るため、各 leg で不変条件が成立した
+/// 状態で合算される。
+fn get_fare_wrapper(store: &Store, graph: Option<&Graph>, from: &str, to: &str, vc: VehicleClass, depth: usize) -> FareResult {
+    let result = get_fare_checked(store, graph, from, to, vc, depth);
+    let mut body = match result {
+        FareResult::Ok(b) => b,
+        err => return err,
+    };
+    if from == to {
+        return FareResult::Ok(body);
+    }
+    let basis = body
+        .fares
+        .normal
+        .or(body.fares.etc)
+        .or(body.fares.midnight)
+        .or(body.fares.holiday);
+    let mut breakdown = aggregate_breakdown(std::mem::take(&mut body.breakdown));
+    if breakdown.is_empty() {
+        breakdown = breakdown_for_leg(
+            store,
+            graph,
+            from,
+            to,
+            basis.unwrap_or(0.0),
+            body.distance_km.unwrap_or(0.0),
+            vc,
+            None,
+        );
+    }
+    body.breakdown = reconcile_breakdown(breakdown, basis);
+    FareResult::Ok(body)
+}
+
+/// FIX9 端点チェック付き計算（departure=null、TS getFareChecked 相当）
 /// 2026-12-20 TS同期: ord_group・経路パス方式の方向判定・exit_etc_dir
-fn get_fare_depth(store: &Store, graph: Option<&Graph>, from: &str, to: &str, vc: VehicleClass, depth: usize) -> FareResult {
+fn get_fare_checked(store: &Store, graph: Option<&Graph>, from: &str, to: &str, vc: VehicleClass, depth: usize) -> FareResult {
     if from == to {
         return get_fare_inner(store, graph, from, to, vc);
     }
@@ -3215,7 +3484,11 @@ fn get_fare_depth(store: &Store, graph: Option<&Graph>, from: &str, to: &str, vc
         {
             return FareResult::Err("etc_only_endpoint".to_string());
         }
-        body.breakdown = Vec::new();
+        // 内訳は全消去せず残す。fare_share は通常料金基準の按分なので、
+        // 抑制後の基準料金（etc、無ければ midnight/holiday）へ比例
+        // 再配分して合計を一致させる。
+        let basis = body.fares.etc.or(body.fares.midnight).or(body.fares.holiday);
+        body.breakdown = reconcile_breakdown(std::mem::take(&mut body.breakdown), basis);
     }
     FareResult::Ok(body)
 }
