@@ -29,6 +29,10 @@ pub struct PairTable {
 
 impl PairTable {
     pub fn get(&self, from: &str, to: &str, vc: VehicleClass) -> Option<PairFare> {
+        // FIX79: ミラーは合成 leg・被覆・ガード確認では見えない。
+        self.get_direct(from, to, vc).filter(|e| !e.mirror)
+    }
+    pub fn get_direct(&self, from: &str, to: &str, vc: VehicleClass) -> Option<PairFare> {
         self.index
             .get(&(from.to_string(), to.to_string()))
             .and_then(|classes| classes[vc.idx()])
@@ -378,6 +382,7 @@ fn parse_pair_entry(v: &Value) -> PairFare {
             .get("x")
             .and_then(|x| x.get("etc_uturn_fare"))
             .and_then(|x| x.as_f64()),
+        mirror: v.get("r").and_then(|x| x.as_f64()).map_or(false, |x| x != 0.0),
     }
 }
 

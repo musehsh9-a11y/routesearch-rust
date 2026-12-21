@@ -2439,7 +2439,7 @@ fn kv_explore(
                     Some(e) => e,
                     None => continue,
                 };
-                if entry.n.is_none() && entry.e.is_none() {
+                if entry.mirror || (entry.n.is_none() && entry.e.is_none()) {
                     continue;
                 }
                 let c = if mode == ComposeMode::Etc { entry.e } else { entry.n };
@@ -2774,7 +2774,7 @@ fn kv_state_next(
                     .and_then(|(_, classes)| classes[vc.idx()]);
                 match direct_entry {
                     None => return None,
-                    Some(e) if e.n.is_none() && e.e.is_none() => return None,
+                    Some(e) if e.mirror || (e.n.is_none() && e.e.is_none()) => return None,
                     _ => {}
                 }
             }
@@ -2918,8 +2918,8 @@ fn get_fare_inner(store: &Store, graph: Option<&Graph>, from: &str, to: &str, vc
         });
     }
 
-    // 1. KV ペア表引き
-    let pair = store.pairs.get(from, to, vc);
+    // 1. KV ペア表引き（FIX79 ミラー含む直接引き）
+    let pair = store.pairs.get_direct(from, to, vc);
     if let Some(pair) = pair {
         if pair.n.is_some() || pair.e.is_some() {
             let mut passed = vec![

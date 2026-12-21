@@ -150,6 +150,8 @@ pub struct PairFare {
     pub h: Option<f64>,
     pub d: Option<f64>,
     pub etc_uturn_fare: Option<f64>,
+    /// FIX79: 公表ペア逆方向ミラー (r=1)。直接ペア引き専用で合成 leg には使わない。
+    pub mirror: bool,
 }
 
 #[derive(Clone, Debug)]
