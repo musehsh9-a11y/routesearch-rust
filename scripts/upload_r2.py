@@ -253,13 +253,63 @@ def cmd_verify(args, token, account_id):
     print("verify: OK (meta + shard 0..2648 全件あり)")
 
 
+def cmd_delete_prefix(args, token, account_id):
+    prefix = f"precompute/{args.data_version}/"
+    keys = []
+    cursor = None
+    while True:
+        q = {"prefix": prefix, "per_page": "1000"}
+        if cursor:
+            q["cursor"] = cursor
+        path = (
+            f"/accounts/{account_id}/r2/buckets/{args.bucket}/objects?"
+            + urllib.parse.urlencode(q)
+        )
+        status, body = api_request("GET", path, token)
+        if status != 200 or not body.get("success"):
+            print(f"ERROR: 一覧取得失敗 status={status} errors={body.get('errors')}", file=sys.stderr)
+            sys.exit(1)
+        result = body.get("result") or []
+        objects = result.get("objects", []) if isinstance(result, dict) else result
+        keys.extend(o.get("key") for o in objects)
+        info = body.get("result_info") or {}
+        cursor = info.get("cursor")
+        if not cursor or not objects:
+            break
+    print(f"delete-prefix: prefix={prefix} objects={len(keys)}")
+    def delete_one(key):
+        quoted = urllib.parse.quote(key, safe="/")
+        for attempt in range(15):
+            try:
+                status, body = api_request(
+                    "DELETE",
+                    f"/accounts/{account_id}/r2/buckets/{args.bucket}/objects/{quoted}",
+                    token,
+                )
+            except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+                status, body = 0, {"errors": [str(e)]}
+            if status in (200, 204) and (status == 204 or body.get("success")):
+                return key
+            if status not in (0, 429) and status < 500:
+                raise RuntimeError(f"DELETE failed {key}: status={status} errors={body.get('errors')}")
+            time.sleep(min(90, 5 * (2**attempt)) + random.uniform(0, 10))
+        raise RuntimeError(f"DELETE failed {key}: retries exhausted")
+    done = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        for _ in ex.map(delete_one, keys):
+            done += 1
+            if done % 500 == 0 or done == len(keys):
+                print(f"  deleted {done}/{len(keys)}")
+    print(f"delete-prefix: done {done} objects")
+
+
 def main():
     p = argparse.ArgumentParser()
     sub = p.add_subparsers(dest="cmd", required=True)
-    for name in ("ensure-bucket", "upload", "verify"):
+    for name in ("ensure-bucket", "upload", "verify", "delete-prefix"):
         sp = sub.add_parser(name)
         sp.add_argument("--bucket", default="routesearch-fares")
-        if name in ("upload", "verify"):
+        if name in ("upload", "verify", "delete-prefix"):
             sp.add_argument("--data-version", required=True)
         if name == "upload":
             sp.add_argument("--dir", required=True)
@@ -279,6 +329,8 @@ def main():
         cmd_upload(args, token, account_id)
     elif args.cmd == "verify":
         cmd_verify(args, token, account_id)
+    elif args.cmd == "delete-prefix":
+        cmd_delete_prefix(args, token, account_id)
 
 
 if __name__ == "__main__":
