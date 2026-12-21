@@ -57,6 +57,55 @@ fn graph_dist_km(graph: Option<&Graph>, a: &str, b: &str) -> f64 {
     }
 }
 
+// 距離欠損の機械補完（2026-12-21）。TS estDistKm と同一計算:
+// 公式距離（ペア表 d / グラフ最短距離）が無い leg は両端座標の
+// 直線距離×1.3 で埋める。料金には触れない。
+fn est_dist_km(store: &Store, a: &str, b: &str) -> f64 {
+    if a == b {
+        return 0.0;
+    }
+    let na = store.meta.node_by_id.get(a).map(|&i| &store.meta.nodes[i]);
+    let nb = store.meta.node_by_id.get(b).map(|&i| &store.meta.nodes[i]);
+    let (na, nb) = match (na, nb) {
+        (Some(x), Some(y)) => (x, y),
+        _ => return 0.0,
+    };
+    let (lat1, lon1, lat2, lon2) = match (na.lat, na.lon, nb.lat, nb.lon) {
+        (Some(a), Some(b), Some(c), Some(d)) => (a, b, c, d),
+        _ => return 0.0,
+    };
+    let rad = std::f64::consts::PI / 180.0;
+    let h = ((lat2 - lat1) * rad / 2.0).sin().powi(2)
+        + (lat1 * rad).cos() * (lat2 * rad).cos() * ((lon2 - lon1) * rad / 2.0).sin().powi(2);
+    let straight = 6371.0 * 2.0 * h.sqrt().asin();
+    // 同座標ツインでも下限 0.1km（TS estDistKm と同一）。
+    if straight <= 0.0 {
+        return 0.1;
+    }
+    (js_round(straight * 1.3 * 10.0) / 10.0).max(0.1)
+}
+
+/// leg 距離の決定: ペア表 d → グラフ最短距離 → 座標補完（TS legDistKm）。
+fn leg_dist_km(
+    store: &Store,
+    graph: Option<&Graph>,
+    a: &str,
+    b: &str,
+    pair_d: Option<f64>,
+) -> f64 {
+    if let Some(d) = pair_d {
+        if d > 0.0 {
+            return d;
+        }
+    }
+    let gd = graph_dist_km(graph, a, b);
+    if gd > 0.0 {
+        gd
+    } else {
+        est_dist_km(store, a, b)
+    }
+}
+
 pub fn formula_fare(segs: &[Segment], vc: VehicleClass, terminal: f64) -> FareSet {
     FareSet {
         normal: Some(
@@ -716,10 +765,16 @@ fn breakdown_for_leg(
     }
     if routes.len() == 2 {
         let share1 = round10(fare / 2.0);
-        let km1 = js_round(dist_km * 5.0) / 10.0;
+        let km1 = (js_round(dist_km * 5.0) / 10.0).max(0.1);
         return vec![
             breakdown_row(store, &routes[0], km1, share1, Some(from)),
-            breakdown_row(store, &routes[1], dist_km - km1, fare - share1, Some(to)),
+            breakdown_row(
+                store,
+                &routes[1],
+                (dist_km - km1).max(0.1),
+                fare - share1,
+                Some(to),
+            ),
         ];
     }
     // 両端とも路線不明（データ欠落時の最後の砦）。表示名は汎用名になる。
@@ -897,12 +952,15 @@ fn leg_fare_uncached(
     if let Some(pair) = store.pairs.get(a, b, vc) {
         if pair.n.is_some() || pair.e.is_some() {
             let mut path = vec![a.to_string(), b.to_string()];
-            let mut dist = pair.d.unwrap_or(0.0);
+            let mut dist = leg_dist_km(store, graph, a, b, pair.d);
             let mut steps: Vec<Step> = Vec::new();
             if let Some(g) = graph {
                 if let Some((sp_dist, sp_path)) = g.shortest_path(a, b) {
                     path = sp_path.clone();
                     dist = js_round(sp_dist * 10.0) / 10.0;
+                    if dist <= 0.0 {
+                        dist = est_dist_km(store, a, b);
+                    }
                     steps = g.path_steps(&sp_path);
                 }
             }
@@ -1055,7 +1113,7 @@ fn kv_only_leg(
             midnight: pair.m,
             holiday: pair.h,
         },
-        dist: pair.d.unwrap_or_else(|| graph_dist_km(graph, a, b)),
+        dist: leg_dist_km(store, graph, a, b, pair.d),
         path: vec![a.to_string(), b.to_string()],
         steps: Vec::new(),
     })
@@ -1443,7 +1501,7 @@ fn compose_run(
                             midnight: pair.m,
                             holiday: pair.h,
                         },
-                        dist: pair.d.unwrap_or_else(|| graph_dist_km(self.graph, u, v)),
+                        dist: leg_dist_km(store, self.graph, u, v, pair.d),
                         path: vec![u.to_string(), v.to_string()],
                         steps: Vec::new(),
                     },
@@ -1477,7 +1535,7 @@ fn compose_run(
                             midnight: None,
                             holiday: None,
                         },
-                        dist: graph_dist_km(self.graph, u, v),
+                        dist: leg_dist_km(store, self.graph, u, v, None),
                         path: vec![u.to_string(), v.to_string()],
                         steps: Vec::new(),
                     },
@@ -1501,7 +1559,7 @@ fn compose_run(
                         midnight: pair.m,
                         holiday: pair.h,
                     },
-                    dist: pair.d.unwrap_or_else(|| graph_dist_km(self.graph, u, v)),
+                    dist: leg_dist_km(store, self.graph, u, v, pair.d),
                     path: vec![u.to_string(), v.to_string()],
                     steps: Vec::new(),
                 },
@@ -2507,7 +2565,7 @@ fn kv_price_path(
                             midnight: pair.m,
                             holiday: pair.h,
                         },
-                        dist: pair.d.unwrap_or_else(|| graph_dist_km(graph, &a, &b)),
+                        dist: leg_dist_km(store, graph, &a, &b, pair.d),
                         path: vec![a.clone(), b.clone()],
                         steps: Vec::new(),
                     },
@@ -2560,7 +2618,7 @@ fn kv_price_path(
                             midnight: None,
                             holiday: None,
                         },
-                        dist: graph_dist_km(graph, &a, &nodes_path[j + 1]),
+                        dist: leg_dist_km(store, graph, &a, &nodes_path[j + 1], None),
                         path: nodes_path[i..j + 2].to_vec(),
                         steps: Vec::new(),
                     },
@@ -2869,15 +2927,23 @@ fn get_fare_inner(store: &Store, graph: Option<&Graph>, from: &str, to: &str, vc
                 (to.to_string(), node_name(store, graph, to)),
             ];
             let mut steps: Vec<Step> = Vec::new();
+            let mut graph_dist = 0.0;
             if let Some(g) = graph {
-                if let Some((_, sp_path)) = g.shortest_path(from, to) {
+                if let Some((sp_dist, sp_path)) = g.shortest_path(from, to) {
                     passed = sp_path
                         .iter()
                         .map(|id| (id.clone(), node_name(store, graph, id)))
                         .collect();
                     steps = g.path_steps(&sp_path);
+                    graph_dist = js_round(sp_dist * 10.0) / 10.0;
                 }
             }
+            // 距離はペア表 d → グラフ最短距離 → 座標補完（TS と同一）。
+            let published_dist = match pair.d {
+                Some(d) if d > 0.0 => d,
+                _ if graph_dist > 0.0 => graph_dist,
+                _ => est_dist_km(store, from, to),
+            };
             // 内訳は通過 steps から合成する（従来は空で、表示側が空ラベル行を
             // 作る原因になっていた。例: 東京→御殿場）。steps が無い公表ペア
             // （ペアネットワーク等）は共有ネットワーク/両端路線の行で代表させる。
@@ -2885,7 +2951,7 @@ fn get_fare_inner(store: &Store, graph: Option<&Graph>, from: &str, to: &str, vc
             let basis = pair.n.or(pair.e).or(pair.m).or(pair.h).unwrap_or(0.0);
             return FareResult::Ok(FareBody {
                 source: "published",
-                distance_km: pair.d,
+                distance_km: Some(published_dist),
                 fares: FareSet {
                     normal: pair.n,
                     etc: pair.e,
@@ -2898,7 +2964,7 @@ fn get_fare_inner(store: &Store, graph: Option<&Graph>, from: &str, to: &str, vc
                     from,
                     to,
                     basis,
-                    pair.d.unwrap_or(0.0),
+                    published_dist,
                     vc,
                     Some(&steps),
                 ),
@@ -2908,9 +2974,10 @@ fn get_fare_inner(store: &Store, graph: Option<&Graph>, from: &str, to: &str, vc
         // 1.5 ETC Uターン料金のみ
         if pair.n.is_none() && pair.e.is_none() {
             if let Some(uturn) = pair.etc_uturn_fare {
+                let uturn_dist = leg_dist_km(store, graph, from, to, pair.d);
                 return FareResult::Ok(FareBody {
                     source: "published",
-                    distance_km: pair.d,
+                    distance_km: Some(uturn_dist),
                     fares: FareSet {
                         normal: None,
                         etc: Some(uturn),
@@ -2925,7 +2992,7 @@ fn get_fare_inner(store: &Store, graph: Option<&Graph>, from: &str, to: &str, vc
                         from,
                         to,
                         uturn,
-                        pair.d.unwrap_or(0.0),
+                        uturn_dist,
                         vc,
                         None,
                     ),
@@ -2947,23 +3014,26 @@ fn get_fare_inner(store: &Store, graph: Option<&Graph>, from: &str, to: &str, vc
             if nf == nt {
                 if let Some(net) = fixed.networks.get(nf) {
                     if let Some(fare) = net.fares[vc.idx()] {
-                        let mut distance: Option<f64> = None;
+                        let mut distance = 0.0;
                         let mut passed = vec![
                             (from.to_string(), node_name(store, graph, from)),
                             (to.to_string(), node_name(store, graph, to)),
                         ];
                         if let Some(g) = graph {
                             if let Some((sp_dist, sp_path)) = g.shortest_path(from, to) {
-                                distance = Some(js_round(sp_dist * 10.0) / 10.0);
+                                distance = js_round(sp_dist * 10.0) / 10.0;
                                 passed = sp_path
                                     .iter()
                                     .map(|id| (id.clone(), node_name(store, graph, id)))
                                     .collect();
                             }
                         }
+                        if distance <= 0.0 {
+                            distance = est_dist_km(store, from, to);
+                        }
                         return FareResult::Ok(FareBody {
                             source: "flat",
-                            distance_km: distance,
+                            distance_km: Some(distance),
                             fares: FareSet {
                                 normal: Some(fare),
                                 etc: Some(fare),
@@ -2977,7 +3047,7 @@ fn get_fare_inner(store: &Store, graph: Option<&Graph>, from: &str, to: &str, vc
                                 from,
                                 to,
                                 fare,
-                                distance.unwrap_or(0.0),
+                                distance,
                                 vc,
                                 None,
                             ),
@@ -3022,20 +3092,28 @@ fn get_fare_inner(store: &Store, graph: Option<&Graph>, from: &str, to: &str, vc
                     None
                 };
                 if flat_from.is_some() || flat_to.is_some() {
-                    let from_points: Vec<String> = if flat_from.is_some() {
-                        gw_from.iter().map(|g| g.graph_node.clone()).collect()
+                    // (graph_node, flat_node) の組。flat_node は定額部分の
+                    // 距離補完（座標）に使う。
+                    let from_points: Vec<(String, String)> = if flat_from.is_some() {
+                        gw_from
+                            .iter()
+                            .map(|g| (g.graph_node.clone(), g.node.clone()))
+                            .collect()
                     } else {
-                        vec![from.to_string()]
+                        vec![(from.to_string(), from.to_string())]
                     };
-                    let to_points: Vec<String> = if flat_to.is_some() {
-                        gw_to.iter().map(|g| g.graph_node.clone()).collect()
+                    let to_points: Vec<(String, String)> = if flat_to.is_some() {
+                        gw_to
+                            .iter()
+                            .map(|g| (g.graph_node.clone(), g.node.clone()))
+                            .collect()
                     } else {
-                        vec![to.to_string()]
+                        vec![(to.to_string(), to.to_string())]
                     };
-                    let mut best_combo: Option<(LegResult, f64)> = None;
+                    let mut best_combo: Option<(LegResult, f64, String, String)> = None;
                     for ga in &from_points {
                         for gb in &to_points {
-                            let leg = match leg_fare(store, graph, ga, gb, vc, true, false) {
+                            let leg = match leg_fare(store, graph, &ga.0, &gb.0, vc, true, false) {
                                 Some(l) => l,
                                 None => continue,
                             };
@@ -3046,14 +3124,15 @@ fn get_fare_inner(store: &Store, graph: Option<&Graph>, from: &str, to: &str, vc
                             let total = flat_from.unwrap_or(0.0) + leg_normal + flat_to.unwrap_or(0.0);
                             if best_combo
                                 .as_ref()
-                                .map(|(_, t)| total < *t)
+                                .map(|(_, t, _, _)| total < *t)
                                 .unwrap_or(true)
                             {
-                                best_combo = Some((leg, total));
+                                best_combo =
+                                    Some((leg, total, ga.1.clone(), gb.1.clone()));
                             }
                         }
                     }
-                    if let Some((leg, total)) = best_combo {
+                    if let Some((leg, total, flat_from_node, flat_to_node)) = best_combo {
                         let fares = FareSet {
                             normal: Some(total),
                             etc: leg
@@ -3063,9 +3142,27 @@ fn get_fare_inner(store: &Store, graph: Option<&Graph>, from: &str, to: &str, vc
                             midnight: None,
                             holiday: None,
                         };
+                        // 定額部分の距離は座標補完（従来は0kmで
+                        // distance_km からも欠けていた）。
+                        let flat_from_dist = if flat_from.is_some() {
+                            est_dist_km(store, from, &flat_from_node).max(0.1)
+                        } else {
+                            0.0
+                        };
+                        let flat_to_dist = if flat_to.is_some() {
+                            est_dist_km(store, &flat_to_node, to).max(0.1)
+                        } else {
+                            0.0
+                        };
                         let mut breakdown: Vec<BreakdownRow> = Vec::new();
                         if let (Some(ff), Some(nf)) = (flat_from, &net_from) {
-                            breakdown.push(breakdown_row(store, nf, 0.0, ff, Some(from)));
+                            breakdown.push(breakdown_row(
+                                store,
+                                nf,
+                                flat_from_dist,
+                                ff,
+                                Some(from),
+                            ));
                         }
                         // leg の内訳: steps が無い公表ペア leg や通常料金0の leg でも
                         // 行を落とさない（従来は leg 料金分が内訳合計から欠けた）。
@@ -3084,7 +3181,13 @@ fn get_fare_inner(store: &Store, graph: Option<&Graph>, from: &str, to: &str, vc
                             ));
                         }
                         if let (Some(ft), Some(nt)) = (flat_to, &net_to) {
-                            breakdown.push(breakdown_row(store, nt, 0.0, ft, Some(to)));
+                            breakdown.push(breakdown_row(
+                                store,
+                                nt,
+                                flat_to_dist,
+                                ft,
+                                Some(to),
+                            ));
                         }
                         let mut passed_ids: Vec<String> = vec![from.to_string()];
                         for id in &leg.path {
@@ -3097,7 +3200,10 @@ fn get_fare_inner(store: &Store, graph: Option<&Graph>, from: &str, to: &str, vc
                         }
                         return FareResult::Ok(FareBody {
                             source: "computed",
-                            distance_km: Some(leg.dist),
+                            distance_km: Some(
+                                js_round((flat_from_dist + leg.dist + flat_to_dist) * 10.0)
+                                    / 10.0,
+                            ),
                             fares,
                             breakdown,
                             passed: passed_ids
@@ -3354,7 +3460,7 @@ fn get_fare_wrapper(store: &Store, graph: Option<&Graph>, from: &str, to: &str, 
             from,
             to,
             basis.unwrap_or(0.0),
-            body.distance_km.unwrap_or(0.0),
+            body.distance_km.unwrap_or_else(|| est_dist_km(store, from, to)),
             vc,
             None,
         );
