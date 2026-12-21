@@ -3372,13 +3372,89 @@ fn try_direction_detour(
         b.1.cmp(&a.1)
             .then(a.2.partial_cmp(&b.2).unwrap())
     });
+
+    // 追加候補（2026-12-21 direction184）: 既存候補6件が全滅した場合のみ、
+    // 同一路線の残り・グラフ近傍・同一ペアネットワーク近傍の出入り可能
+    // ノードを折り返し候補に加える。路線端のハーフIC（みえ朝日・いよ小松・
+    // 鹿浜橋/加賀等）は同一路線の先に候補が無く接続路線側で折り返すため。
+    let capable = |n: &NodeMeta| {
+        n.entry.as_deref() != Some("no") && n.exit.as_deref() != Some("no")
+    };
+    let mut extra: Vec<String> = Vec::new();
+    let mut extra_seen: HashSet<String> = candidates.iter().map(|c| c.0.clone()).collect();
+    let mut push_extra = |id: &str, extra: &mut Vec<String>, seen: &mut HashSet<String>| {
+        if id != from && id != to && seen.insert(id.to_string()) {
+            extra.push(id.to_string());
+        }
+    };
+    {
+        let mut same: Vec<&NodeMeta> = store.meta.nodes.iter().filter(|n| {
+            !n.route.is_empty() && n.route == endpoint.route
+                && n.ord_group.as_deref().unwrap_or("") == endpoint.ord_group.as_deref().unwrap_or("")
+                && capable(n)
+                && n.ord.map_or(false, |o| if blocked_entry { (o - ep_ord) * dir > 0.0 } else { (o - ep_ord) * dir < 0.0 })
+        }).collect();
+        same.sort_by(|a, b| (a.ord.unwrap() - ep_ord).abs().partial_cmp(&(b.ord.unwrap() - ep_ord).abs()).unwrap());
+        for n in same { push_extra(&n.id.clone(), &mut extra, &mut extra_seen); }
+    }
+    if let Some(g) = graph {
+        let mut dist: HashMap<String, f64> = HashMap::new();
+        let mut frontier: Vec<String> = vec![endpoint_id.to_string()];
+        dist.insert(endpoint_id.to_string(), 0.0);
+        for _ in 0..3 {
+            let mut next_frontier: Vec<String> = Vec::new();
+            for u in &frontier {
+                if let Some(entries) = g.adj.get(u.as_str()) {
+                    for e in entries {
+                        let nd = dist[u.as_str()] + e.km;
+                        if dist.get(&e.to).map_or(true, |&d| nd < d) {
+                            dist.insert(e.to.clone(), nd);
+                            next_frontier.push(e.to.clone());
+                        }
+                    }
+                }
+            }
+            frontier = next_frontier;
+        }
+        let mut near: Vec<(String, f64)> = dist.into_iter()
+            .filter(|(id, _)| id != endpoint_id)
+            .filter(|(id, _)| store.meta.node_by_id.get(id.as_str())
+                .map_or(false, |&i| capable(&store.meta.nodes[i])))
+            .collect();
+        near.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+        for (id, _) in near { push_extra(&id.clone(), &mut extra, &mut extra_seen); }
+    }
+    if let Some(pns) = store.meta.fixed.as_ref().and_then(|f| f.pair_networks.as_ref()) {
+        for (net, pn) in pns.iter() {
+            // 名古屋高速は未公表の複合移動を再入場合成で作らない判定
+            // （FIX75/76）があるため、同一ネット近傍候補は使わない。
+            if net == "NAGOYA_EXP" { continue; }
+            if !pn.nodes.iter().any(|id| id == endpoint_id) { continue; }
+            let mut near: Vec<(String, f64)> = pn.nodes.iter()
+                .filter_map(|id| {
+                    let &i = store.meta.node_by_id.get(id.as_str())?;
+                    let n = &store.meta.nodes[i];
+                    if !capable(n) { return None; }
+                    let d = match (endpoint.lat, endpoint.lon, n.lat, n.lon) {
+                        (Some(a), Some(b), Some(c), Some(d)) => (a - c).powi(2) + (b - d).powi(2),
+                        _ => f64::MAX,
+                    };
+                    Some((id.clone(), d))
+                }).collect();
+            near.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+            for (id, _) in near { push_extra(&id.clone(), &mut extra, &mut extra_seen); }
+        }
+    }
+    let extra: Vec<String> = extra.into_iter().take(12).collect();
     let sum = |a: Option<f64>, b: Option<f64>| match (a, b) {
         (Some(x), Some(y)) => Some(x + y),
         _ => None,
     };
     // 候補は JCT/双子優先・近い順。最初に成立した迂回を返す
     // （全候補評価は事前計算を重くするため）。
-    for (cand, _, _) in candidates.iter().take(6) {
+    let cand_ids: Vec<String> = candidates.iter().take(6).map(|c| c.0.clone())
+        .chain(extra.into_iter()).collect();
+    for cand in &cand_ids {
         let leg1 = match get_fare_wrapper(store, graph, from, cand, vc, depth + 1) {
             FareResult::Ok(b) => b,
             FareResult::Err(_) => continue,
@@ -3535,7 +3611,41 @@ fn get_fare_checked(store: &Store, graph: Option<&Graph>, from: &str, to: &str, 
     let result = get_fare_inner(store, graph, from, to, vc);
     let mut body = match result {
         FareResult::Ok(b) => b,
-        err => return err,
+        err => {
+            // 内側計算が無回答でも、ハーフIC端点なら折り返し迂回で到達
+            // できる場合がある（2026-12-21: 第二阪奈ペアネットワーク化で
+            // 西石切・小瀬がらみ 6,812 区間が no_route_in_graph になり
+            // 迂回合成が発火しなくなった）。両 leg 成立時のみ返す。
+            // 両端点が同一ペアネットワーク内なら表が到達可能性を定義
+            // する（FIX37 ガードA）ため迂回合成で答えない。
+            let same_pair_net = store
+                .meta
+                .fixed
+                .as_ref()
+                .and_then(|f| f.pair_networks.as_ref())
+                .map(|nets| {
+                    nets.values().any(|info| {
+                        info.nodes.iter().any(|n| n == from)
+                            && info.nodes.iter().any(|n| n == to)
+                    })
+                })
+                .unwrap_or(false);
+            if !same_pair_net && from_meta.and_then(|m| m.entry_dir).is_some() {
+                if let Some(body) =
+                    try_direction_detour(store, graph, from, to, vc, true, depth)
+                {
+                    return FareResult::Ok(body);
+                }
+            }
+            if !same_pair_net && to_meta.and_then(|m| m.exit_dir).is_some() {
+                if let Some(body) =
+                    try_direction_detour(store, graph, from, to, vc, false, depth)
+                {
+                    return FareResult::Ok(body);
+                }
+            }
+            return err;
+        }
     };
     // パスから端点方向を補完（路線跨ぎでも実方向で判定する）
     if entry_sign.is_none() || exit_sign.is_none() {
