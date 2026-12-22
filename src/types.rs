@@ -172,6 +172,9 @@ pub struct NodeMeta {
     pub exit_etc_dir: Option<f64>,
     pub ord_group: Option<String>,
     pub ord: Option<f64>,
+    /// FIX68: 方向制限で到達不可の相手 (ノードID or 路線ID)
+    pub blocked_to: Vec<String>,
+    pub blocked_from: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -221,6 +224,9 @@ pub struct FlatNetwork {
     pub name: String,
     /// 車種 index 順。未登録は None
     pub fares: [Option<f64>; 5],
+    /// FIX68: 定額ネットの深夜/休日料金 (福岡・北九州 ETC時間帯割引)
+    pub fares_midnight: [Option<f64>; 5],
+    pub fares_holiday: [Option<f64>; 5],
 }
 
 #[derive(Clone, Debug)]

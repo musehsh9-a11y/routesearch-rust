@@ -1532,8 +1532,8 @@ fn compose_run(
                         fares: FareSet {
                             normal: Some(fare),
                             etc: Some(fare),
-                            midnight: None,
-                            holiday: None,
+                            midnight: fixed.networks.get(net)?.fares_midnight[self.vc.idx()],
+                            holiday: fixed.networks.get(net)?.fares_holiday[self.vc.idx()],
                         },
                         dist: leg_dist_km(store, self.graph, u, v, None),
                         path: vec![u.to_string(), v.to_string()],
@@ -2615,8 +2615,8 @@ fn kv_price_path(
                         fares: FareSet {
                             normal: Some(fare),
                             etc: Some(fare),
-                            midnight: None,
-                            holiday: None,
+                            midnight: fixed.networks.get(&net).and_then(|n| n.fares_midnight[vc.idx()]),
+                            holiday: fixed.networks.get(&net).and_then(|n| n.fares_holiday[vc.idx()]),
                         },
                         dist: leg_dist_km(store, graph, &a, &nodes_path[j + 1], None),
                         path: nodes_path[i..j + 2].to_vec(),
@@ -3037,8 +3037,8 @@ fn get_fare_inner(store: &Store, graph: Option<&Graph>, from: &str, to: &str, vc
                             fares: FareSet {
                                 normal: Some(fare),
                                 etc: Some(fare),
-                                midnight: None,
-                                holiday: None,
+                                midnight: net.fares_midnight[vc.idx()],
+                                holiday: net.fares_holiday[vc.idx()],
                             },
                             // 定額ネットワーク行として内訳を作る（従来は空）。
                             breakdown: breakdown_for_leg(
@@ -3133,14 +3133,31 @@ fn get_fare_inner(store: &Store, graph: Option<&Graph>, from: &str, to: &str, vc
                         }
                     }
                     if let Some((leg, total, flat_from_node, flat_to_node)) = best_combo {
+                        // FIX68: 定額部分の深夜/休日料金が登録されていれば合成
+                        let flat_slot = |midnight: bool| -> Option<f64> {
+                            let pick = |net: &Option<String>, present: bool| -> Option<f64> {
+                                if !present {
+                                    return Some(0.0);
+                                }
+                                let n = fixed.networks.get(net.as_ref()?)?;
+                                if midnight { n.fares_midnight[vc.idx()] } else { n.fares_holiday[vc.idx()] }
+                            };
+                            Some(pick(&net_from, flat_from.is_some())? + pick(&net_to, flat_to.is_some())?)
+                        };
                         let fares = FareSet {
                             normal: Some(total),
                             etc: leg
                                 .fares
                                 .etc
                                 .map(|e| flat_from.unwrap_or(0.0) + e + flat_to.unwrap_or(0.0)),
-                            midnight: None,
-                            holiday: None,
+                            midnight: match (flat_slot(true), leg.fares.midnight) {
+                                (Some(a), Some(b)) => Some(a + b),
+                                _ => None,
+                            },
+                            holiday: match (flat_slot(false), leg.fares.holiday) {
+                                (Some(a), Some(b)) => Some(a + b),
+                                _ => None,
+                            },
                         };
                         // 定額部分の距離は座標補完（従来は0kmで
                         // distance_km からも欠けていた）。
@@ -3378,6 +3395,21 @@ fn get_fare_checked(store: &Store, graph: Option<&Graph>, from: &str, to: &str, 
     }
     if to_meta.map(|m| m.exit.as_deref()) == Some(Some("no")) {
         return FareResult::Err(format!("exit_not_allowed: {to}"));
+    }
+    // FIX68: 方向制限で到達不可の相手は迂回合成せず無回答
+    if let Some(fm) = from_meta {
+        if fm.blocked_to.iter().any(|x| x == to)
+            || to_meta.map(|m| fm.blocked_to.contains(&m.route)).unwrap_or(false)
+        {
+            return FareResult::Err(format!("entry_direction_not_allowed: {from}"));
+        }
+    }
+    if let Some(tm) = to_meta {
+        if tm.blocked_from.iter().any(|x| x == from)
+            || from_meta.map(|m| tm.blocked_from.contains(&m.route)).unwrap_or(false)
+        {
+            return FareResult::Err(format!("exit_direction_not_allowed: {to}"));
+        }
     }
     // 方面違反は (理由, 入口側か) を返す
     let dir_violation = |entry_sign: Option<i64>, exit_sign: Option<i64>| -> Option<(String, bool)> {

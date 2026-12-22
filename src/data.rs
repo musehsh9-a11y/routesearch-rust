@@ -183,6 +183,14 @@ fn parse_nodes(v: &Value) -> Vec<NodeMeta> {
                 exit_etc_dir: opt_f(&n["exit_etc_dir"]),
                 ord_group: opt_s(&n["ord_group"]),
                 ord: opt_f(&n["ord"]),
+                blocked_to: n["blocked_to"]
+                    .as_array()
+                    .map(|a| a.iter().map(|x| s(x)).collect())
+                    .unwrap_or_default(),
+                blocked_from: n["blocked_from"]
+                    .as_array()
+                    .map(|a| a.iter().map(|x| s(x)).collect())
+                    .unwrap_or_default(),
             });
         }
     }
@@ -271,19 +279,24 @@ fn parse_fixed(v: &Value) -> FixedData {
     let mut networks: IndexMap<String, FlatNetwork> = IndexMap::new();
     if let Some(obj) = v.get("networks").and_then(|x| x.as_object()) {
         for (id, net) in obj {
-            let mut fares = [None; 5];
-            if let Some(f) = net.get("fares").and_then(|x| x.as_object()) {
-                for (cls, val) in f {
-                    if let Some(vc) = VehicleClass::from_name(cls) {
-                        fares[vc.idx()] = val.as_f64();
+            let parse_fares = |key: &str| {
+                let mut fares = [None; 5];
+                if let Some(f) = net.get(key).and_then(|x| x.as_object()) {
+                    for (cls, val) in f {
+                        if let Some(vc) = VehicleClass::from_name(cls) {
+                            fares[vc.idx()] = val.as_f64();
+                        }
                     }
                 }
-            }
+                fares
+            };
             networks.insert(
                 id.clone(),
                 FlatNetwork {
                     name: s(&net["name"]),
-                    fares,
+                    fares: parse_fares("fares"),
+                    fares_midnight: parse_fares("fares_midnight"),
+                    fares_holiday: parse_fares("fares_holiday"),
                 },
             );
         }
