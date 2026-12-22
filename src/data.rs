@@ -19,6 +19,15 @@ pub struct Meta {
     pub fixed: Option<FixedData>,
     pub data_version: String,
     pub matrix: Option<MatrixData>,
+    /// FIX70: 限定フォールバック allowlist (M:fallback_allow)。
+    /// (from, to, 車種idx) で、車種idx は VehicleClass::idx()
+    /// (0=light, 1=ordinary, 2=medium, 3=large, 4=extra_large)。
+    /// キーが無い旧データでは空 = フォールバック全面無効 (.68 挙動)。
+    pub fallback_allow: HashSet<(String, String, u8)>,
+    /// FIX70: allowlist の基準データ版 (M:fallback_allow の base)。
+    /// 判定には使わず、データ検証・報告用に保持する。
+    #[allow(dead_code)]
+    pub fallback_allow_base: Option<String>,
 }
 
 /// ペア表: from -> [(to, 車種別エントリ)]（記載順保持）+ 高速引き用索引
@@ -399,6 +408,43 @@ fn parse_pair_entry(v: &Value) -> PairFare {
     }
 }
 
+/// FIX70: M:fallback_allow = {"base":"2026-12-22.67",
+/// "pairs":[[from,to,clsIdx],...]} を読む。キーが無ければ空。
+/// キーがあるのに形式が壊れている場合は、黙って無効化して
+/// 復帰対象を落とさないようエラーにする。
+fn parse_fallback_allow(
+    v: Option<&Value>,
+) -> Result<(HashSet<(String, String, u8)>, Option<String>), String> {
+    let mut out: HashSet<(String, String, u8)> = HashSet::new();
+    let v = match v {
+        Some(v) => v,
+        None => return Ok((out, None)),
+    };
+    let base = v.get("base").and_then(|x| x.as_str()).map(|x| x.to_string());
+    let pairs = v
+        .get("pairs")
+        .and_then(|x| x.as_array())
+        .ok_or_else(|| "M:fallback_allow: pairs が配列でない".to_string())?;
+    for (i, p) in pairs.iter().enumerate() {
+        let arr = p
+            .as_array()
+            .filter(|a| a.len() == 3)
+            .ok_or_else(|| format!("M:fallback_allow: pairs[{i}] が [from,to,clsIdx] でない"))?;
+        let from = arr[0]
+            .as_str()
+            .ok_or_else(|| format!("M:fallback_allow: pairs[{i}][0] が文字列でない"))?;
+        let to = arr[1]
+            .as_str()
+            .ok_or_else(|| format!("M:fallback_allow: pairs[{i}][1] が文字列でない"))?;
+        let cls = arr[2]
+            .as_u64()
+            .filter(|c| *c < 5)
+            .ok_or_else(|| format!("M:fallback_allow: pairs[{i}][2] が 0..4 でない"))?;
+        out.insert((from.to_string(), to.to_string(), cls as u8));
+    }
+    Ok((out, base))
+}
+
 fn read_json_file(path: &Path) -> Result<Value, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("read {}: {e}", path.display()))?;
@@ -408,7 +454,7 @@ fn read_json_file(path: &Path) -> Result<Value, String> {
 pub fn load_store(data_dir: &Path) -> Result<Store, String> {
     // メタ取得: kv_meta.json があればそこから、無ければ個別ファイルから
     let kv_meta_path = data_dir.join("kv_meta.json");
-    let (nodes_v, graph_v, fixed_v, info_v, matrix_v);
+    let (nodes_v, graph_v, fixed_v, info_v, matrix_v, fallback_allow_v);
     if kv_meta_path.exists() {
         let rows = read_json_file(&kv_meta_path)?;
         let mut map: HashMap<String, String> = HashMap::new();
@@ -438,6 +484,7 @@ pub fn load_store(data_dir: &Path) -> Result<Store, String> {
         fixed_v = get("M:fixed")?;
         info_v = get("M:info")?;
         matrix_v = get("M:matrix")?;
+        fallback_allow_v = get("M:fallback_allow")?;
     } else {
         let get_file = |name: &str| -> Result<Option<Value>, String> {
             let p = data_dir.join(name);
@@ -452,6 +499,7 @@ pub fn load_store(data_dir: &Path) -> Result<Store, String> {
         fixed_v = get_file("fixed.json")?;
         info_v = get_file("info.json")?;
         matrix_v = get_file("matrix.json")?;
+        fallback_allow_v = get_file("fallback_allow.json")?;
     }
 
     let nodes = nodes_v.as_ref().map(|v| parse_nodes(v)).unwrap_or_default();
@@ -468,6 +516,8 @@ pub fn load_store(data_dir: &Path) -> Result<Store, String> {
         .unwrap_or("unknown")
         .to_string();
     let matrix = matrix_v.as_ref().map(|v| parse_matrix(v));
+    let (fallback_allow, fallback_allow_base) =
+        parse_fallback_allow(fallback_allow_v.as_ref())?;
 
     // ペア表シャード 0..255
     let mut outs: IndexMap<String, Vec<(String, [Option<PairFare>; 5])>> = IndexMap::new();
@@ -545,6 +595,8 @@ pub fn load_store(data_dir: &Path) -> Result<Store, String> {
             fixed,
             data_version,
             matrix,
+            fallback_allow,
+            fallback_allow_base,
         },
         graph,
         pairs: PairTable { outs, index },
