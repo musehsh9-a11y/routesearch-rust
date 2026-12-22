@@ -851,14 +851,78 @@ pub struct LegResult {
     pub steps: Vec<Step>,
 }
 
+/// FIX69: 代替経路フォールバック（方向制限）。TS fare.ts の
+/// ordSignOf / entryDirOk / exitDirOk と同一規則: 同一路線・同一
+/// ord_group のノードとの ord 差符号で実進行方向を決め、符号が
+/// 確定しない場合は可とする。方向可否は leg / 候補の選択時点で
+/// 判定し、違反する候補だけを除外して次の候補を試す。
+fn node_meta<'a>(store: &'a Store, id: &str) -> Option<&'a NodeMeta> {
+    store.meta.node_by_id.get(id).map(|&i| &store.meta.nodes[i])
+}
+
+fn ord_sign_of(store: &Store, a_id: &str, b_id: &str) -> Option<i64> {
+    let a = node_meta(store, a_id)?;
+    let b = node_meta(store, b_id)?;
+    if a.route.is_empty()
+        || a.route != b.route
+        || a.ord_group.as_deref().unwrap_or("") != b.ord_group.as_deref().unwrap_or("")
+    {
+        return None;
+    }
+    let d = b.ord? - a.ord?;
+    Some(if d > 0.0 { 1 } else if d < 0.0 { -1 } else { 0 })
+}
+
+fn entry_dir_ok(store: &Store, from_id: &str, path: &[String]) -> bool {
+    let dir = match node_meta(store, from_id).and_then(|m| m.entry_dir) {
+        Some(d) => d,
+        None => return true,
+    };
+    for id in path.iter().skip(1) {
+        if let Some(sign) = ord_sign_of(store, from_id, id) {
+            if sign != 0 {
+                return sign as f64 == dir;
+            }
+        }
+    }
+    true
+}
+
+fn exit_dir_ok(store: &Store, to_id: &str, path: &[String]) -> bool {
+    let dir = match node_meta(store, to_id).and_then(|m| m.exit_dir) {
+        Some(d) => d,
+        None => return true,
+    };
+    let upto = path.len().saturating_sub(1);
+    for id in path[..upto].iter().rev() {
+        if let Some(sign) = ord_sign_of(store, id, to_id) {
+            if sign != 0 {
+                return sign as f64 == dir;
+            }
+        }
+    }
+    true
+}
+
+fn endpoint_dir_ok(store: &Store, from_id: &str, to_id: &str, path: &[String]) -> bool {
+    entry_dir_ok(store, from_id, path) && exit_dir_ok(store, to_id, path)
+}
+
 fn compliant_shortest_leg(
     store: &Store,
     graph: &Graph,
     a: &str,
     b: &str,
     vc: VehicleClass,
+    endpoint_dir: (bool, bool),
 ) -> Option<LegResult> {
     let (dist, path) = graph.shortest_path(a, b)?;
+    if endpoint_dir.0 && !entry_dir_ok(store, a, &path) {
+        return None;
+    }
+    if endpoint_dir.1 && !exit_dir_ok(store, b, &path) {
+        return None;
+    }
     if graph.path_uses_restricted_pair(&path) {
         return None;
     }
@@ -900,10 +964,12 @@ fn leg_fare(
     vc: VehicleClass,
     fare_candidates: bool,
     compliant_fallback: bool,
+    // FIX69: (a が出発端点, b が到着端点)
+    endpoint_dir: (bool, bool),
 ) -> Option<LegResult> {
     use std::cell::RefCell;
     thread_local! {
-        static LEG_CACHE: RefCell<HashMap<(String, String, u8, bool, bool), Option<LegResult>, crate::types::FxBuildHasher>> =
+        static LEG_CACHE: RefCell<HashMap<(String, String, u8, bool, bool, bool, bool), Option<LegResult>, crate::types::FxBuildHasher>> =
             RefCell::new(HashMap::default());
     }
     let key = (
@@ -912,11 +978,13 @@ fn leg_fare(
         vc as u8,
         fare_candidates,
         compliant_fallback,
+        endpoint_dir.0,
+        endpoint_dir.1,
     );
     if let Some(hit) = LEG_CACHE.with(|c| c.borrow().get(&key).cloned()) {
         return hit;
     }
-    let result = leg_fare_uncached(store, graph, a, b, vc, fare_candidates, compliant_fallback);
+    let result = leg_fare_uncached(store, graph, a, b, vc, fare_candidates, compliant_fallback, endpoint_dir);
     LEG_CACHE.with(|c| {
         let mut cache = c.borrow_mut();
         if cache.len() >= 300_000 {
@@ -935,7 +1003,12 @@ fn leg_fare_uncached(
     vc: VehicleClass,
     fare_candidates: bool,
     compliant_fallback: bool,
+    endpoint_dir: (bool, bool),
 ) -> Option<LegResult> {
+    let dir_ok_path = |path: &[String]| -> bool {
+        (!endpoint_dir.0 || entry_dir_ok(store, a, path))
+            && (!endpoint_dir.1 || exit_dir_ok(store, b, path))
+    };
     if a == b {
         return Some(LegResult {
             fares: FareSet {
@@ -964,17 +1037,21 @@ fn leg_fare_uncached(
                     steps = g.path_steps(&sp_path);
                 }
             }
-            return Some(LegResult {
-                fares: FareSet {
-                    normal: pair.n,
-                    etc: pair.e,
-                    midnight: pair.m,
-                    holiday: pair.h,
-                },
-                dist,
-                path,
-                steps,
-            });
+            // FIX69: 公表ペアでも端点方向に反する接近しか示せない
+            // 場合は返さず、グラフ候補の代替経路を試す。
+            if dir_ok_path(&path) {
+                return Some(LegResult {
+                    fares: FareSet {
+                        normal: pair.n,
+                        etc: pair.e,
+                        midnight: pair.m,
+                        holiday: pair.h,
+                    },
+                    dist,
+                    path,
+                    steps,
+                });
+            }
         }
     }
     let graph = graph?;
@@ -983,7 +1060,7 @@ fn leg_fare_uncached(
     stats::add(6, _t.elapsed().as_nanos());
     if dist_cands.is_empty() {
         if compliant_fallback {
-            if let Some(fb) = compliant_shortest_leg(store, graph, a, b, vc) {
+            if let Some(fb) = compliant_shortest_leg(store, graph, a, b, vc, endpoint_dir) {
                 return Some(fb);
             }
         }
@@ -1017,27 +1094,92 @@ fn leg_fare_uncached(
         }
     }
     let mut best: Option<(FareSet, (f64, Vec<String>))> = None;
-    for cand in &candidates {
-        let steps = graph.path_steps(&cand.1);
-        let _t = std::time::Instant::now();
-        let f = composed_route_fare(store, graph, &cand.1, &steps, vc);
-        stats::add(7, _t.elapsed().as_nanos());
-        if f.normal.is_none() {
-            continue;
+    let mut saw_dir_invalid = false;
+    let price_candidates = |cands: &[(f64, Vec<String>)],
+                                best: &mut Option<(FareSet, (f64, Vec<String>))>,
+                                saw_dir_invalid: &mut bool| {
+        for cand in cands {
+            // FIX69: 端点方向に反する候補は除外し、次の候補を試す。
+            if !dir_ok_path(&cand.1) {
+                *saw_dir_invalid = true;
+                continue;
+            }
+            let steps = graph.path_steps(&cand.1);
+            let _t = std::time::Instant::now();
+            let f = composed_route_fare(store, graph, &cand.1, &steps, vc);
+            stats::add(7, _t.elapsed().as_nanos());
+            if f.normal.is_none() {
+                continue;
+            }
+            let better = match &*best {
+                None => true,
+                Some((bf, _)) => f.normal.unwrap() < bf.normal.unwrap(),
+            };
+            if better {
+                *best = Some((f, cand.clone()));
+            }
         }
-        let better = match &best {
-            None => true,
-            Some((bf, _)) => f.normal.unwrap() < bf.normal.unwrap(),
-        };
-        if better {
-            best = Some((f, cand.clone()));
+    };
+    price_candidates(&candidates, &mut best, &mut saw_dir_invalid);
+    if best.is_none() && saw_dir_invalid {
+        // FIX69: 方向可の候補が通常枠に入っていない場合は、失敗時に
+        // 限り候補枠を広げて代替経路を探す。
+        let seen: HashSet<String> = candidates.iter().map(|c| c.1.join("\0")).collect();
+        let extra: Vec<(f64, Vec<String>)> = graph
+            .candidate_paths(a, b, 20, 3.0, None, None)
+            .into_iter()
+            .filter(|c| !seen.contains(&c.1.join("\0")))
+            .collect();
+        if !extra.is_empty() {
+            price_candidates(&extra, &mut best, &mut saw_dir_invalid);
+        }
+        if best.is_none() {
+            // FIX69: 候補枠の拡大でも入らない場合は、端点方向に反する
+            // 最初/最後の辺を禁止した最短路を直接構成する。
+            let mut banned: HashSet<String> = HashSet::new();
+            if endpoint_dir.0 {
+                if let Some(dir) = node_meta(store, a).and_then(|m| m.entry_dir) {
+                    if let Some(entries) = graph.adj.get(a) {
+                        for e in entries {
+                            if let Some(sign) = ord_sign_of(store, a, &e.to) {
+                                if sign != 0 && sign as f64 != dir {
+                                    banned.insert(format!("{a}\0{}", e.to));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if endpoint_dir.1 {
+                if let Some(dir) = node_meta(store, b).and_then(|m| m.exit_dir) {
+                    for (u, entries) in &graph.adj {
+                        for e in entries {
+                            if e.to != b {
+                                continue;
+                            }
+                            if let Some(sign) = ord_sign_of(store, u, b) {
+                                if sign != 0 && sign as f64 != dir {
+                                    banned.insert(format!("{u}\0{b}"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !banned.is_empty() {
+                if let Some(sp) = graph.shortest_path_banned_edges(a, b, &banned) {
+                    if dir_ok_path(&sp.1) {
+                        price_candidates(&[sp], &mut best, &mut saw_dir_invalid);
+                    }
+                }
+            }
         }
     }
     let (fares, cand) = match best {
         Some(b) => b,
         None => {
             if compliant_fallback {
-                if let Some(fb) = compliant_shortest_leg(store, graph, a, b, vc) {
+                if let Some(fb) = compliant_shortest_leg(store, graph, a, b, vc, endpoint_dir) {
                     return Some(fb);
                 }
             }
@@ -1222,22 +1364,40 @@ fn compose_across_regions(
         if !allow_multi {
             return None;
         }
-        compose_run(
-            store,
-            graph,
-            from,
-            to,
-            vc,
-            mode,
-            true,
-            &mut Budget {
-                evals: 0,
-                max_evals: 128,
-                pops: 0,
-                max_pops: 128,
-            },
-            true,
-        )
+        let mut multi_budget = Budget {
+            evals: 0,
+            max_evals: 128,
+            pops: 0,
+            max_pops: 128,
+        };
+        let multi = compose_run(store, graph, from, to, vc, mode, true, &mut multi_budget, true);
+        if multi.is_some() {
+            return multi;
+        }
+        // FIX69: 予算上限で打ち切られて失敗した場合に限り、予算を
+        // 256 に広げて1回だけ再試行する（最終段であり既存回答には
+        // 到達しない）。
+        if multi_budget.pops > multi_budget.max_pops
+            || multi_budget.evals > multi_budget.max_evals
+        {
+            return compose_run(
+                store,
+                graph,
+                from,
+                to,
+                vc,
+                mode,
+                true,
+                &mut Budget {
+                    evals: 0,
+                    max_evals: 256,
+                    pops: 0,
+                    max_pops: 256,
+                },
+                true,
+            );
+        }
+        None
     };
     let normal = run_mode(ComposeMode::Normal);
     if normal.is_some() {
@@ -1433,6 +1593,8 @@ fn compose_run(
         graph: Option<&'a Graph>,
         vc: VehicleClass,
         allow_graph_legs: bool,
+        trip_from: &'a str,
+        trip_to: &'a str,
         region_of: &'a IndexMap<String, String>,
         pair_nets_of: &'a IndexMap<String, Vec<String>>,
         portal_adj: &'a IndexMap<String, Vec<String>>,
@@ -1444,7 +1606,25 @@ fn compose_run(
             if let Some(hit) = self.cache.get(&key) {
                 return hit.clone();
             }
-            let result = self.leg_between_inner(u, v, budget);
+            let result = self.leg_between_inner(u, v, budget).and_then(|leg| {
+                // FIX69: 最初の leg（u=from）と最後の leg（v=to）は
+                // 端点方向に反したら使わない。Dijkstra が別ポータル・
+                // 別 leg 組み合わせの代替合成を選ぶ。
+                let full_path: Vec<String> = if leg.leg.path.first().map(|s| s.as_str()) == Some(u) {
+                    leg.leg.path.clone()
+                } else {
+                    let mut p = vec![u.to_string()];
+                    p.extend(leg.leg.path.iter().cloned());
+                    p
+                };
+                if u == self.trip_from && !entry_dir_ok(self.store, self.trip_from, &full_path) {
+                    return None;
+                }
+                if v == self.trip_to && !exit_dir_ok(self.store, self.trip_to, &full_path) {
+                    return None;
+                }
+                Some(leg)
+            });
             self.cache.insert(key, result.clone());
             result
         }
@@ -1522,7 +1702,7 @@ fn compose_run(
                 if budget.evals > budget.max_evals {
                     return None;
                 }
-                let leg = leg_fare(store, self.graph, u, v, self.vc, false, false)?;
+                let leg = leg_fare(store, self.graph, u, v, self.vc, false, false, (u == self.trip_from, v == self.trip_to))?;
                 return Some(CompLeg::new(leg, u, v));
             }
             if let Some(net) = ru.strip_prefix("F:") {
@@ -1576,6 +1756,8 @@ fn compose_run(
         graph,
         vc,
         allow_graph_legs,
+        trip_from: from,
+        trip_to: to,
         region_of,
         pair_nets_of: &pair_nets_of,
         portal_adj,
@@ -1805,6 +1987,14 @@ fn compose_run(
                 if tail.iter().any(|n| u.seen.contains(n)) {
                     continue;
                 }
+                // FIX69: 最終 leg では経路全体の端点方向で判定する。
+                if v == to {
+                    let mut full = u.rec.path.clone();
+                    full.extend_from_slice(&tail);
+                    if !endpoint_dir_ok(store, from, to, &full) {
+                        continue;
+                    }
+                }
                 let mut seen = u.seen.clone();
                 for n in &tail {
                     seen.insert(n.clone());
@@ -1946,6 +2136,10 @@ fn compose_run(
             };
             let mut path = rec.path.clone();
             path.extend_from_slice(&tail);
+            // FIX69: 最終 leg では経路全体の端点方向で判定する。
+            if v == to && !endpoint_dir_ok(store, from, to, &path) {
+                continue;
+            }
             let mut legs = rec.legs.clone();
             legs.push(leg.clone());
             best.insert(
@@ -1980,12 +2174,23 @@ fn compose_run(
     })
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ChainKind {
     Kv,
     Portal,
     Flat,
     Graph,
+}
+
+impl ChainKind {
+    fn name(self) -> &'static str {
+        match self {
+            ChainKind::Kv => "kv",
+            ChainKind::Portal => "portal",
+            ChainKind::Flat => "flat",
+            ChainKind::Graph => "graph",
+        }
+    }
 }
 
 fn compose_kv_chain(
@@ -2143,9 +2348,51 @@ fn kv_chain_run(
         extra_key,
     );
     let final_key = tree.first_pop.get(to)?.clone();
-    kv_price_path(
+    let (result, mut ban_edge) = kv_price_path(
         store, graph, from, to, vc, mode, region_of, pair_net_of_kv, &tree, final_key,
-    )
+    );
+    if result.is_some() {
+        return result;
+    }
+    // FIX69: 圧縮段（ガードB'・leg 価格付け・端点方向）で落ちた
+    // 場合は、落ちた辺を禁止して次善経路で再試行する（最大6回。
+    // TS composeKvChain と同一）。再試行の探索は宛先依存（出口方向
+    // フィルタ）のためキャッシュ木を使わず都度探索する。第1試行が
+    // 成功するペアには一切影響しない。
+    let mut banned: HashSet<String> = HashSet::new();
+    for _ in 0..6 {
+        let edge = match ban_edge {
+            Some(e) if !banned.contains(&e) => e,
+            _ => break,
+        };
+        banned.insert(edge);
+        let tree = kv_explore(
+            store,
+            graph,
+            from,
+            Some(to),
+            vc,
+            mode,
+            b_prime_aware,
+            region_of,
+            portal_adj,
+            flat_members,
+            pair_net_of_kv,
+            &banned,
+        );
+        let final_key = match tree.first_pop.get(to) {
+            Some(k) => k.clone(),
+            None => break,
+        };
+        let (result, next_ban) = kv_price_path(
+            store, graph, from, to, vc, mode, region_of, pair_net_of_kv, &tree, final_key,
+        );
+        if result.is_some() {
+            return result;
+        }
+        ban_edge = next_ban;
+    }
+    None
 }
 
 struct KvTree {
@@ -2188,6 +2435,7 @@ fn kv_tree_cached(
         store,
         graph,
         from,
+        None,
         vc,
         mode,
         b_prime_aware,
@@ -2195,6 +2443,7 @@ fn kv_tree_cached(
         portal_adj,
         flat_members,
         pair_net_of_kv,
+        &HashSet::new(),
     ));
     KV_CACHE.with(|c| {
         let mut cache = c.borrow_mut();
@@ -2211,6 +2460,9 @@ fn kv_explore(
     store: &Store,
     graph: Option<&Graph>,
     from: &str,
+    // FIX69: Some のとき最後の一歩の出口方向フィルタを適用する
+    // （宛先依存のためキャッシュ木では None）。
+    trip_to: Option<&str>,
     vc: VehicleClass,
     mode: ComposeMode,
     b_prime_aware: bool,
@@ -2218,6 +2470,8 @@ fn kv_explore(
     portal_adj: &IndexMap<String, Vec<String>>,
     flat_members: &IndexMap<String, Vec<String>>,
     pair_net_of_kv: &dyn Fn(&str, &str) -> Option<String>,
+    // FIX69: 圧縮段で落ちた辺の禁止集合（`${kind}:${u}>${v}`）
+    banned: &HashSet<String>,
 ) -> KvTree {
     let fixed = store.meta.fixed.as_ref();
     let net_node_sets = &store.statics.net_node_sets;
@@ -2368,6 +2622,35 @@ fn kv_explore(
                     return;
                 }
             }
+            // FIX69: 圧縮段で落ちた辺は再試行では使わない。
+            if !banned.is_empty()
+                && (banned.contains(&format!("{}:{}>{}", kind.name(), u, v))
+                    || (kind == ChainKind::Kv && banned.contains(&format!("kv:*>{}", v))))
+            {
+                return;
+            }
+            // FIX69: 最初の一歩（入口方向）と最後の一歩（出口方向）が
+            // 端点方向に反する辺は使わない。
+            if u == from {
+                if let Some(dir) = node_meta(store, from).and_then(|m| m.entry_dir) {
+                    if let Some(sign) = ord_sign_of(store, from, v) {
+                        if sign != 0 && sign as f64 != dir {
+                            return;
+                        }
+                    }
+                }
+            }
+            if let Some(to) = trip_to {
+                if v == to {
+                    if let Some(dir) = node_meta(store, to).and_then(|m| m.exit_dir) {
+                        if let Some(sign) = ord_sign_of(store, &u, to) {
+                            if sign != 0 && sign as f64 != dir {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
             *relaxations += 1;
             let nd = d + w;
             if b_prime_aware {
@@ -2500,12 +2783,12 @@ fn kv_price_path(
     pair_net_of_kv: &dyn Fn(&str, &str) -> Option<String>,
     tree: &KvTree,
     final_key: String,
-) -> Option<CompResult> {
+) -> (Option<CompResult>, Option<String>) {
+    // FIX69: 失敗時は禁止すべき辺（`${kind}:${u}>${v}`）を返す。
     let fixed = store.meta.fixed.as_ref();
     let prev = &tree.prev;
     let node_of = &tree.node_of;
     let start_key = &tree.start_key;
-    let _ = to;
 
     // ノード列の復元
     let mut nodes_path: Vec<String> = Vec::new();
@@ -2513,7 +2796,10 @@ fn kv_price_path(
     {
         let mut cur = final_key;
         while cur != *start_key {
-            let (p, kind) = prev.get(&cur)?.clone();
+            let (p, kind) = match prev.get(&cur) {
+                Some(x) => x.clone(),
+                None => return (None, None),
+            };
             nodes_path.push(node_of.get(&cur).unwrap().clone());
             kinds.push(kind);
             cur = p;
@@ -2536,25 +2822,65 @@ fn kv_price_path(
                     j += 1;
                 }
                 let b = nodes_path[j + 1].clone();
-                let g = graph?;
-                let leg = leg_fare(store, Some(g), &a, &b, vc, false, false)?;
+                let g = match graph {
+                    Some(g) => g,
+                    None => return (None, None),
+                };
+                let mut leg = leg_fare(
+                    store,
+                    Some(g),
+                    &a,
+                    &b,
+                    vc,
+                    false,
+                    false,
+                    (a == from, b == to),
+                );
+                if leg.is_none() {
+                    // FIX69: legFare の候補再探索が失敗しても、実際の
+                    // ノード列そのものは価格付けできる場合がある。
+                    let run_path: Vec<String> = nodes_path[i..j + 2].to_vec();
+                    // 方向制約ペアに触れる実経路は価格付けしない。
+                    if g.path_uses_restricted_pair(&run_path) {
+                        return (None, Some(format!("graph:{}>{}", a, nodes_path[i + 1])));
+                    }
+                    let run_steps = g.path_steps(&run_path);
+                    let run_fares = composed_route_fare(store, g, &run_path, &run_steps, vc);
+                    if run_fares.normal.is_some() || run_fares.etc.is_some() {
+                        leg = Some(LegResult {
+                            fares: run_fares,
+                            dist: js_round(g.path_distance(&run_path) * 10.0) / 10.0,
+                            path: run_path,
+                            steps: run_steps,
+                        });
+                    }
+                }
+                let leg = match leg {
+                    Some(l) => l,
+                    None => {
+                        return (None, Some(format!("graph:{}>{}", a, nodes_path[i + 1])));
+                    }
+                };
                 if mode == ComposeMode::Etc {
                     if leg.fares.etc.is_none() {
-                        return None;
+                        return (None, Some(format!("graph:{}>{}", a, nodes_path[i + 1])));
                     }
                 } else if leg.fares.normal.is_none() {
-                    return None;
+                    return (None, Some(format!("graph:{}>{}", a, nodes_path[i + 1])));
                 }
                 if !push_leg_kv_chain(store, vc, region_of, &mut legs, CompLeg::new(leg, &a, &b)) {
-                    return None;
+                    return (None, None);
                 }
                 i = j + 1;
             }
             ChainKind::Kv => {
                 let b = nodes_path[i + 1].clone();
-                let pair = store.pairs.get(&a, &b, vc)?;
+                let pair = match store.pairs.get(&a, &b, vc) {
+                    Some(p) => p,
+                    None => return (None, Some(format!("kv:{a}>{b}"))),
+                };
                 if pair.n.is_none() && pair.e.is_none() {
-                    return None;
+                    return (None, Some(format!("kv:{a}>{b}")));
                 }
                 let pair_net = pair_net_of_kv(&a, &b);
                 let leg = CompLeg {
@@ -2575,8 +2901,25 @@ fn kv_price_path(
                     pair_net,
                     portal: false,
                 };
+                // FIX69: ガードB' で落ちた場合はチェーン開始 leg を
+                // 禁止して別ポータルからの次善経路を試す。
+                // FIX69: 最終 leg で落ちた場合は接続ノード a への KV
+                // 到達全般を、途中で落ちた場合は到達ノード b への KV
+                // 到達全般を禁止し、別ポータル経由の到達に切り替える。
+                let ban_edge = match legs.last() {
+                    Some(last)
+                        if last.pair_net.is_some() && last.flat_net.is_none() && !last.portal =>
+                    {
+                        if b == to {
+                            format!("kv:*>{}", a)
+                        } else {
+                            format!("kv:*>{}", b)
+                        }
+                    }
+                    _ => format!("kv:{a}>{b}"),
+                };
                 if !push_leg_kv_chain(store, vc, region_of, &mut legs, leg) {
-                    return None;
+                    return (None, Some(ban_edge));
                 }
                 i += 1;
             }
@@ -2603,9 +2946,18 @@ fn kv_price_path(
                 i += 1;
             }
             ChainKind::Flat => {
-                let fixed = fixed?;
-                let net = fixed.node_network.get(&a)?.clone();
-                let fare = fixed.networks.get(&net)?.fares[vc.idx()]?;
+                let fixed = match fixed {
+                    Some(f) => f,
+                    None => return (None, None),
+                };
+                let net = match fixed.node_network.get(&a) {
+                    Some(n) => n.clone(),
+                    None => return (None, None),
+                };
+                let fare = match fixed.networks.get(&net).and_then(|n| n.fares[vc.idx()]) {
+                    Some(f) => f,
+                    None => return (None, None),
+                };
                 let mut j = i;
                 while j + 1 < kinds.len() && kinds[j + 1] == ChainKind::Flat {
                     j += 1;
@@ -2629,14 +2981,14 @@ fn kv_price_path(
                     portal: false,
                 };
                 if !push_leg_kv_chain(store, vc, region_of, &mut legs, leg) {
-                    return None;
+                    return (None, None);
                 }
                 i = j + 1;
             }
         }
     }
     if legs.is_empty() {
-        return None;
+        return (None, None);
     }
     let mut normal = Some(0.0);
     let mut etc = Some(0.0);
@@ -2657,17 +3009,40 @@ fn kv_price_path(
         };
         path.extend_from_slice(tail);
     }
-    Some(CompResult {
-        fares: FareSet {
-            normal,
-            etc,
-            midnight,
-            holiday,
-        },
-        dist: js_round(dist_sum * 10.0) / 10.0,
-        path,
-        legs,
-    })
+    // FIX69: 端点方向の最終確認。反する場合は最初/最後の一歩を
+    // 禁止して再試行する。
+    if !entry_dir_ok(store, from, &path) {
+        return (
+            None,
+            Some(format!("{}:{}>{}", kinds[0].name(), nodes_path[0], nodes_path[1])),
+        );
+    }
+    if !exit_dir_ok(store, to, &path) {
+        let last = kinds.len() - 1;
+        return (
+            None,
+            Some(format!(
+                "{}:{}>{}",
+                kinds[last].name(),
+                nodes_path[last],
+                nodes_path[last + 1]
+            )),
+        );
+    }
+    (
+        Some(CompResult {
+            fares: FareSet {
+                normal,
+                etc,
+                midnight,
+                holiday,
+            },
+            dist: js_round(dist_sum * 10.0) / 10.0,
+            path,
+            legs,
+        }),
+        None,
+    )
 }
 
 fn push_leg_kv_chain(
@@ -2949,7 +3324,11 @@ fn get_fare_inner(store: &Store, graph: Option<&Graph>, from: &str, to: &str, vc
             // （ペアネットワーク等）は共有ネットワーク/両端路線の行で代表させる。
             // 基準料金は normal、ETC のみの公表ペアでは etc（以下同様）。
             let basis = pair.n.or(pair.e).or(pair.m).or(pair.h).unwrap_or(0.0);
-            return FareResult::Ok(FareBody {
+            // FIX69: 端点方向に反する接近しか示せない公表ペアは返さず、
+            // 代替経路を試す。
+            let passed_ids: Vec<String> = passed.iter().map(|(id, _)| id.clone()).collect();
+            if endpoint_dir_ok(store, from, to, &passed_ids) {
+                return FareResult::Ok(FareBody {
                 source: "published",
                 distance_km: Some(published_dist),
                 fares: FareSet {
@@ -2969,7 +3348,8 @@ fn get_fare_inner(store: &Store, graph: Option<&Graph>, from: &str, to: &str, vc
                     Some(&steps),
                 ),
                 passed,
-            });
+                });
+            }
         }
         // 1.5 ETC Uターン料金のみ
         if pair.n.is_none() && pair.e.is_none() {
@@ -3031,7 +3411,11 @@ fn get_fare_inner(store: &Store, graph: Option<&Graph>, from: &str, to: &str, vc
                         if distance <= 0.0 {
                             distance = est_dist_km(store, from, to);
                         }
-                        return FareResult::Ok(FareBody {
+                        // FIX69: 方向違反なら返さず代替経路を試す。
+                        let passed_ids: Vec<String> =
+                            passed.iter().map(|(id, _)| id.clone()).collect();
+                        if endpoint_dir_ok(store, from, to, &passed_ids) {
+                            return FareResult::Ok(FareBody {
                             source: "flat",
                             distance_km: Some(distance),
                             fares: FareSet {
@@ -3052,7 +3436,8 @@ fn get_fare_inner(store: &Store, graph: Option<&Graph>, from: &str, to: &str, vc
                                 None,
                             ),
                             passed,
-                        });
+                            });
+                        }
                     }
                 }
             }
@@ -3113,10 +3498,28 @@ fn get_fare_inner(store: &Store, graph: Option<&Graph>, from: &str, to: &str, vc
                     let mut best_combo: Option<(LegResult, f64, String, String)> = None;
                     for ga in &from_points {
                         for gb in &to_points {
-                            let leg = match leg_fare(store, graph, &ga.0, &gb.0, vc, true, false) {
+                            let leg = match leg_fare(
+                                store,
+                                graph,
+                                &ga.0,
+                                &gb.0,
+                                vc,
+                                true,
+                                false,
+                                (ga.0 == from, gb.0 == to),
+                            ) {
                                 Some(l) => l,
                                 None => continue,
                             };
+                            // FIX69: 端点方向に反する組み合わせは除外する。
+                            {
+                                let mut ids: Vec<String> = vec![from.to_string()];
+                                ids.extend(leg.path.iter().cloned());
+                                ids.push(to.to_string());
+                                if !endpoint_dir_ok(store, from, to, &ids) {
+                                    continue;
+                                }
+                            }
                             let leg_normal = match leg.fares.normal {
                                 Some(n) => n,
                                 None => continue,
@@ -3260,7 +3663,7 @@ fn get_fare_inner(store: &Store, graph: Option<&Graph>, from: &str, to: &str, vc
     // 3. グラフ計算 → 2.6 → 2.7 → 2.8
     if graph.is_some() {
         let _t = std::time::Instant::now();
-        let leg = leg_fare(store, graph, from, to, vc, true, true);
+        let leg = leg_fare(store, graph, from, to, vc, true, true, (true, true));
         stats::add(0, _t.elapsed().as_nanos());
         if let Some(leg) = leg {
             if let Some(normal) = leg.fares.normal {

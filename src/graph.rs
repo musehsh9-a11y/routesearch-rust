@@ -1083,6 +1083,23 @@ impl Graph {
         result
     }
 
+    /// FIX69: 指定辺（`u\0v` 形式）を禁止した最短路。端点方向に反する
+    /// 最初/最後の辺を避けた代替経路を探す用途。結果が方向制約ペアに
+    /// 触れる場合は None。
+    pub fn shortest_path_banned_edges(
+        &self,
+        a: &str,
+        b: &str,
+        banned_edges: &HashSet<String>,
+    ) -> Option<(f64, Vec<String>)> {
+        let (dist, path) = self.dijkstra_path(a, b, &HashSet::new(), banned_edges, None);
+        let path = path?;
+        if self.path_uses_restricted_pair(&path) {
+            return None;
+        }
+        Some((dist, path))
+    }
+
     fn dijkstra_path_restricted(&self, a: &str, b: &str) -> Option<(f64, Vec<String>)> {
         let mut edge_index: IndexMap<String, usize> = IndexMap::new();
         for k in &self.restricted_edges {
