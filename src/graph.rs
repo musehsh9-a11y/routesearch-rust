@@ -22,6 +22,13 @@ fn edge_key(u: &str, v: &str) -> String {
     }
 }
 
+/// candidate_paths の候補経路 (dist, path, p3_added)。
+/// p3_added: P3 候補生成和集合で新たに入った候補（従来の最終候補
+/// 集合に無かった経路）なら true。leg_fare の採用ゲート（fare.rs）が
+/// 追加候補にだけ条件を課すための互換ルール用の目印。外す条件は
+/// TS graph.ts CandidatePath / DECISION.md P3ゲート節と同一。
+pub type CandidatePath = (f64, Vec<String>, bool);
+
 pub struct Graph {
     pub adj: IndexMap<String, Vec<AdjEntry>>,
     pub node_meta: IndexMap<String, GraphNodeMeta>,
@@ -42,7 +49,7 @@ pub struct Graph {
     entry_offsets: Vec<usize>,
     entry_count: usize,
     edge_first: HashMap<usize, (usize, AdjEntry), FxBuildHasher>,
-    candidate_cache: Mutex<IndexMap<String, Vec<(f64, Vec<String>)>, FxBuildHasher>>,
+    candidate_cache: Mutex<IndexMap<String, Vec<CandidatePath>, FxBuildHasher>>,
     shortest_cache: Mutex<IndexMap<String, Option<(f64, Vec<String>)>, FxBuildHasher>>,
 }
 
@@ -963,7 +970,7 @@ impl Graph {
         max_ratio: f64,
         weights: Option<&[f64]>,
         weight_key: Option<&str>,
-    ) -> Vec<(f64, Vec<String>)> {
+    ) -> Vec<CandidatePath> {
         let cache_key: Option<String> = if weights.is_none() {
             Some(format!("{a}\0{b}\0{k}\0{}\0km", js_num(max_ratio)))
         } else if let Some(wk) = weight_key {
@@ -995,7 +1002,7 @@ impl Graph {
         max_ratio: f64,
         weights: Option<&[f64]>,
         weight_key: Option<&str>,
-    ) -> Vec<(f64, Vec<String>)> {
+    ) -> Vec<CandidatePath> {
         let h = self
             .idx_of
             .get(b)
@@ -1100,6 +1107,8 @@ impl Graph {
                             .filter(|(d, _)| *d <= max_ratio * dmin + 1e-9)
                             .take(k)
                             .collect();
+                        let old_keys: HashSet<Vec<String>> =
+                            old_final.iter().map(|p| p.1.clone()).collect();
                         for p in old_final {
                             if !result.iter().any(|r| r.1 == p.1) {
                                 result.push(p);
@@ -1110,7 +1119,15 @@ impl Graph {
                                 .unwrap_or(std::cmp::Ordering::Equal)
                                 .then_with(|| x.1.cmp(&y.1))
                         });
-                        return result;
+                        // P3ゲート用目印: 従来の最終候補（old_final）に
+                        // 無い経路は追加候補（TS 同一）。
+                        return result
+                            .into_iter()
+                            .map(|(d, p)| {
+                                let added = !old_keys.contains(&p);
+                                (d, p, added)
+                            })
+                            .collect();
                     }
                 }
             }
@@ -1125,19 +1142,21 @@ impl Graph {
                 if sp.0 > max_ratio * dmin_unrestricted + 1e-9 {
                     return Vec::new();
                 }
-                return vec![sp];
+                return vec![(sp.0, sp.1, false)];
             }
             let dmin = paths[0].0;
             return paths
                 .into_iter()
                 .filter(|(d, _)| *d <= max_ratio * dmin + 1e-9)
                 .take(k)
+                .map(|(d, p)| (d, p, false))
                 .collect();
         }
         let dmin = paths[0].0;
         paths
             .into_iter()
             .filter(|(d, _)| *d <= max_ratio * dmin + 1e-9)
+            .map(|(d, p)| (d, p, false))
             .collect()
     }
 

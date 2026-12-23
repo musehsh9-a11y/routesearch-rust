@@ -3,7 +3,7 @@
 use crate::data::Store;
 use crate::engine::*;
 use crate::fixed::*;
-use crate::graph::{AdjEntry, Graph};
+use crate::graph::{AdjEntry, CandidatePath, Graph};
 use crate::shard::BreakdownRow;
 use crate::types::*;
 use indexmap::{IndexMap, IndexSet};
@@ -1177,9 +1177,10 @@ fn leg_fare_uncached(
             .as_ref()
             .map(|w| &w[vc.idx()]);
         let weight_key = format!("proxy:{}", vc.name());
-        let mut seen_paths: HashSet<String> = dist_cands
+        let mut by_path: HashMap<String, usize> = candidates
             .iter()
-            .map(|c| c.1.join("\0"))
+            .enumerate()
+            .map(|(i, c)| (c.1.join("\0"), i))
             .collect();
         let _t = std::time::Instant::now();
         let proxy_cands =
@@ -1190,17 +1191,99 @@ fn leg_fare_uncached(
                 break;
             }
             let key = c.1.join("\0");
-            if seen_paths.contains(&key) {
+            if let Some(&i) = by_path.get(&key) {
+                // P3ゲート: 距離生成では追加でも代理生成の従来候補に
+                // あった経路は追加扱いにしない（TS 同一）。
+                if candidates[i].2 && !c.2 {
+                    candidates[i].2 = false;
+                }
                 continue;
             }
-            seen_paths.insert(key);
-            candidates.push((graph.path_distance(&c.1), c.1));
+            by_path.insert(key, candidates.len());
+            candidates.push((graph.path_distance(&c.1), c.1, c.2));
         }
     }
-    let mut best: Option<(FareSet, (f64, Vec<String>))> = None;
+    // P3採用ゲート（互換ルール負債、TS fare.ts legFare と同一意味論）:
+    // P3 和集合で増えた候補（p3_added）は、従来候補の最安を置き換える
+    // 場合に限り、通常料金が厳密に安く、ETC・深夜・休日のどれも
+    // 上がらず null 化せず、端点方向が事後判定と同じ規則で違反で
+    // ないときだけ採用する。従来候補が価格付けできない場合は
+    // 方向適合の追加候補から現行基準で選ぶ。外す条件は TS 参照。
+    // priced: (fares, cand, gate_dir_ok)
+    let mut priced: Vec<(FareSet, CandidatePath, bool)> = Vec::new();
+    let mut best: Option<(FareSet, CandidatePath)> = None;
     let mut saw_dir_invalid = false;
-    let price_candidates = |cands: &[(f64, Vec<String>)],
-                                best: &mut Option<(FareSet, (f64, Vec<String>))>,
+    let gate_dir_ok_path = |path: &[String]| -> bool {
+        endpoint_dir
+            .entry_peer
+            .map(|peer| entry_dir_ok(store, a, path, Some(peer)))
+            .unwrap_or(true)
+            && endpoint_dir
+                .exit_peer
+                .map(|peer| exit_dir_ok(store, b, path, Some(peer)))
+                .unwrap_or(true)
+    };
+    let select_best = |priced: &[(FareSet, CandidatePath, bool)]| -> Option<(FareSet, CandidatePath)> {
+        let mut old_best: Option<&(FareSet, CandidatePath, bool)> = None;
+        for p in priced {
+            if p.1.2 {
+                continue;
+            }
+            let better = match old_best {
+                None => true,
+                Some(ob) => p.0.normal.unwrap() < ob.0.normal.unwrap(),
+            };
+            if better {
+                old_best = Some(p);
+            }
+        }
+        let eligible = |p: &(FareSet, CandidatePath, bool)| -> bool {
+            if !p.1.2 {
+                return true;
+            }
+            if !p.2 {
+                return false;
+            }
+            let ob = match old_best {
+                None => return true,
+                Some(ob) => ob,
+            };
+            if !(p.0.normal.unwrap() < ob.0.normal.unwrap()) {
+                return false;
+            }
+            for (ov, nv) in [
+                (ob.0.etc, p.0.etc),
+                (ob.0.midnight, p.0.midnight),
+                (ob.0.holiday, p.0.holiday),
+            ] {
+                if let Some(ov) = ov {
+                    match nv {
+                        None => return false,
+                        Some(nv) if nv > ov => return false,
+                        _ => {}
+                    }
+                }
+            }
+            true
+        };
+        let mut best: Option<&(FareSet, CandidatePath, bool)> = None;
+        for p in priced {
+            if !eligible(p) {
+                continue;
+            }
+            let better = match best {
+                None => true,
+                Some(bp) => p.0.normal.unwrap() < bp.0.normal.unwrap(),
+            };
+            if better {
+                best = Some(p);
+            }
+        }
+        best.map(|p| (p.0.clone(), p.1.clone()))
+    };
+    let price_candidates = |cands: &[CandidatePath],
+                                priced: &mut Vec<(FareSet, CandidatePath, bool)>,
+                                best: &mut Option<(FareSet, CandidatePath)>,
                                 saw_dir_invalid: &mut bool| {
         for cand in cands {
             // FIX69: 端点方向に反する候補は除外し、次の候補を試す。
@@ -1215,28 +1298,24 @@ fn leg_fare_uncached(
             if f.normal.is_none() {
                 continue;
             }
-            let better = match &*best {
-                None => true,
-                Some((bf, _)) => f.normal.unwrap() < bf.normal.unwrap(),
-            };
-            if better {
-                *best = Some((f, cand.clone()));
-            }
+            let gate_dir_ok = gate_dir_ok_path(&cand.1);
+            priced.push((f, cand.clone(), gate_dir_ok));
         }
+        *best = select_best(priced);
     };
-    price_candidates(&candidates, &mut best, &mut saw_dir_invalid);
+    price_candidates(&candidates, &mut priced, &mut best, &mut saw_dir_invalid);
     // FIX70: Yen 拡張・禁止辺最短路は fallback=true のみ。
     if fallback && best.is_none() && saw_dir_invalid {
         // FIX69: 方向可の候補が通常枠に入っていない場合は、失敗時に
         // 限り候補枠を広げて代替経路を探す。
         let seen: HashSet<String> = candidates.iter().map(|c| c.1.join("\0")).collect();
-        let extra: Vec<(f64, Vec<String>)> = graph
+        let extra: Vec<CandidatePath> = graph
             .candidate_paths(a, b, 20, 3.0, None, None)
             .into_iter()
             .filter(|c| !seen.contains(&c.1.join("\0")))
             .collect();
         if !extra.is_empty() {
-            price_candidates(&extra, &mut best, &mut saw_dir_invalid);
+            price_candidates(&extra, &mut priced, &mut best, &mut saw_dir_invalid);
         }
         if best.is_none() {
             // FIX69: 候補枠の拡大でも入らない場合は、端点方向に反する
@@ -1274,7 +1353,12 @@ fn leg_fare_uncached(
             if !banned.is_empty() {
                 if let Some(sp) = graph.shortest_path_banned_edges(a, b, &banned) {
                     if dir_ok_path(&sp.1) {
-                        price_candidates(&[sp], &mut best, &mut saw_dir_invalid);
+                        price_candidates(
+                            &[(sp.0, sp.1, false)],
+                            &mut priced,
+                            &mut best,
+                            &mut saw_dir_invalid,
+                        );
                     }
                 }
             }
