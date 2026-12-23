@@ -819,14 +819,44 @@ impl Graph {
         weights: Option<&[f64]>,
         h: Option<&[f64]>,
     ) -> Vec<(f64, Vec<String>)> {
+        self.k_shortest_banned(a, b, k, weights, h, &[])
+    }
+
+    /// P3: 禁止辺（edge_key 形式、無向として両方向を禁止）付き Yen 法。
+    /// candidate_paths の制限辺禁止生成の和集合で使う。
+    pub fn k_shortest_banned(
+        &self,
+        a: &str,
+        b: &str,
+        k: usize,
+        weights: Option<&[f64]>,
+        h: Option<&[f64]>,
+        banned_edge_keys: &[&str],
+    ) -> Vec<(f64, Vec<String>)> {
         let (ai, bi) = match (self.idx_of.get(a), self.idx_of.get(b)) {
             (Some(&ai), Some(&bi)) => (ai, bi),
             _ => return Vec::new(),
         };
         let n = self.node_ids.len();
-        let first_prune = h.map(|h| (h, self.greedy_ub_wrap(ai, bi, &[], &[], weights, h)));
+        let mut base_banned: Vec<usize> = Vec::new();
+        for key in banned_edge_keys {
+            if let Some(sep) = key.find('\0') {
+                let u = self.idx_of.get(&key[..sep]);
+                let v = self.idx_of.get(&key[sep + 1..]);
+                if let (Some(&u), Some(&v)) = (u, v) {
+                    base_banned.push(u * n + v);
+                    base_banned.push(v * n + u);
+                }
+            }
+        }
+        let first_prune = h.map(|h| {
+            (
+                h,
+                self.greedy_ub_wrap(ai, bi, &[], &base_banned, weights, h),
+            )
+        });
         let (first_dist, first_path) =
-            self.dijkstra_path_idx(ai, bi, &[], &[], weights, first_prune);
+            self.dijkstra_path_idx(ai, bi, &[], &base_banned, weights, first_prune);
         let first_path = match first_path {
             Some(p) => p,
             None => return Vec::new(),
@@ -851,7 +881,7 @@ impl Graph {
             let prev_path = results.last().unwrap().1.clone();
             for i in 0..prev_path.len().saturating_sub(1) {
                 let root = &prev_path[..i + 1];
-                let mut banned_edges: Vec<usize> = Vec::new();
+                let mut banned_edges: Vec<usize> = base_banned.clone();
                 for (_, rp) in &results {
                     if rp.len() > i && &rp[..i + 1] == root {
                         banned_edges.push(rp[i] * n + rp[i + 1]);
@@ -978,11 +1008,112 @@ impl Graph {
         if !self.restricted_pairs.is_empty()
             && paths.iter().any(|(_, p)| self.path_uses_restricted_pair(p))
         {
-            paths = self
-                .k_shortest(a, b, 40, weights, h.as_ref().map(|rc| rc.as_slice()))
-                .into_iter()
+            let raw40 = self.k_shortest(a, b, 40, weights, h.as_ref().map(|rc| rc.as_slice()));
+            paths = raw40
+                .iter()
                 .filter(|(_, p)| !self.path_uses_restricted_pair(p))
+                .cloned()
                 .collect();
+            // P3: 補充後も準拠候補が k 本未満の場合に限り、関与する
+            // 制限ペアの片方の辺を禁止した生成を和集合する（TS graph.ts
+            // candidatePathsInner と同一意味論）。候補が足りている
+            // ペアでは発動せず回答は不変。戻り値は従来の最終候補集合の
+            // 上位集合になるよう構成する。
+            if paths.len() < k {
+                let involved: Vec<&(String, String)> = self
+                    .restricted_pairs
+                    .iter()
+                    .filter(|(k1, k2)| {
+                        raw40.iter().any(|(_, p)| {
+                            let mut u1 = false;
+                            let mut u2 = false;
+                            for w in p.windows(2) {
+                                let ek = edge_key(&w[0], &w[1]);
+                                if ek == *k1 {
+                                    u1 = true;
+                                } else if ek == *k2 {
+                                    u2 = true;
+                                }
+                            }
+                            u1 && u2
+                        })
+                    })
+                    .collect();
+                if !involved.is_empty() && involved.len() <= 4 {
+                    let mut pool: Vec<(f64, Vec<String>)> = Vec::new();
+                    let mut pool_seen: HashSet<Vec<String>> = HashSet::new();
+                    for p in &paths {
+                        if pool_seen.insert(p.1.clone()) {
+                            pool.push(p.clone());
+                        }
+                    }
+                    let mut old_final: Vec<(f64, Vec<String>)> = Vec::new();
+                    if !paths.is_empty() {
+                        let d0 = paths[0].0;
+                        old_final = paths
+                            .iter()
+                            .filter(|(d, _)| *d <= max_ratio * d0 + 1e-9)
+                            .take(k)
+                            .cloned()
+                            .collect();
+                    } else if weights.is_none() {
+                        // 準拠最短路は倍率枠外でも pool に入れる（FIX62
+                        // フォールバック料金を上回らない保証。TS 同一）。
+                        if let Some(sp) = self.shortest_path(a, b) {
+                            if pool_seen.insert(sp.1.clone()) {
+                                pool.push(sp.clone());
+                            }
+                            if sp.0 <= max_ratio * dmin_unrestricted + 1e-9 {
+                                old_final = vec![sp];
+                            }
+                        }
+                    }
+                    for (k1, k2) in &involved {
+                        for banned in [k1.as_str(), k2.as_str()] {
+                            let gen = self.k_shortest_banned(
+                                a,
+                                b,
+                                k,
+                                weights,
+                                h.as_ref().map(|rc| rc.as_slice()),
+                                &[banned],
+                            );
+                            for p in gen {
+                                if self.path_uses_restricted_pair(&p.1) {
+                                    continue;
+                                }
+                                if pool_seen.insert(p.1.clone()) {
+                                    pool.push(p);
+                                }
+                            }
+                        }
+                    }
+                    if !pool.is_empty() {
+                        pool.sort_by(|x, y| {
+                            x.0.partial_cmp(&y.0)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                                .then_with(|| x.1.cmp(&y.1))
+                        });
+                        let dmin = pool[0].0;
+                        let mut result: Vec<(f64, Vec<String>)> = pool
+                            .into_iter()
+                            .filter(|(d, _)| *d <= max_ratio * dmin + 1e-9)
+                            .take(k)
+                            .collect();
+                        for p in old_final {
+                            if !result.iter().any(|r| r.1 == p.1) {
+                                result.push(p);
+                            }
+                        }
+                        result.sort_by(|x, y| {
+                            x.0.partial_cmp(&y.0)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                                .then_with(|| x.1.cmp(&y.1))
+                        });
+                        return result;
+                    }
+                }
+            }
             if paths.is_empty() {
                 if weights.is_some() {
                     return Vec::new();
