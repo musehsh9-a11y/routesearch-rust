@@ -1090,6 +1090,73 @@ fn leg_fare(
     result
 }
 
+/// 双子 dedup（P4a対処段階2、TS fare.ts legFare dedupExpand 同一意味論）:
+/// 初期候補に双子署名の重複がある場合だけ生成枠を倍々に広げ、k 本の
+/// 相異なる署名が揃うまで深掘りする。深掘りで入った候補は p3_added
+/// として既存の採用ゲートを通す。初期候補の p3_added は保持し、
+/// 深掘り結果が初期署名を失う場合は初期候補を補う。
+fn dedup_expand<F: FnMut(usize) -> Vec<CandidatePath>>(
+    graph: &Graph,
+    a: &str,
+    b: &str,
+    initial: Vec<CandidatePath>,
+    k: usize,
+    mut gen: F,
+) -> Vec<CandidatePath> {
+    let sigs: HashSet<String> = initial
+        .iter()
+        .map(|c| graph.twin_signature(&c.1, a, b))
+        .collect();
+    if sigs.len() == initial.len() {
+        return initial;
+    }
+    let initial_by_key: HashMap<String, bool> =
+        initial.iter().map(|c| (c.1.join("\0"), c.2)).collect();
+    let mut kk = k;
+    let mut cur = initial.clone();
+    while kk < k * 8 {
+        kk *= 2;
+        let deeper = gen(kk);
+        let deeper_len = deeper.len();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut distinct: Vec<CandidatePath> = Vec::new();
+        for c in deeper {
+            let sig = graph.twin_signature(&c.1, a, b);
+            if !seen.insert(sig) {
+                continue;
+            }
+            let p3 = match initial_by_key.get(&c.1.join("\0")) {
+                Some(&init_p3) => init_p3,
+                None => true,
+            };
+            distinct.push((c.0, c.1, p3));
+            if distinct.len() >= k {
+                break;
+            }
+        }
+        for c in &initial {
+            let sig = graph.twin_signature(&c.1, a, b);
+            if seen.insert(sig) {
+                distinct.push(c.clone());
+            }
+        }
+        // 初期候補は双子重複分も含め全て残す（上位集合保証、TS 同一）。
+        let distinct_keys: HashSet<String> =
+            distinct.iter().map(|c| c.1.join("\0")).collect();
+        for c in &initial {
+            if !distinct_keys.contains(&c.1.join("\0")) {
+                distinct.push(c.clone());
+            }
+        }
+        let done = seen.len() >= k || deeper_len < kk;
+        cur = distinct;
+        if done {
+            break;
+        }
+    }
+    cur
+}
+
 fn leg_fare_uncached(
     store: &Store,
     graph: Option<&Graph>,
@@ -1160,7 +1227,14 @@ fn leg_fare_uncached(
     }
     let graph = graph?;
     let _t = std::time::Instant::now();
-    let dist_cands = graph.candidate_paths(a, b, 5, 2.0, None, None);
+    let dist_cands = dedup_expand(
+        graph,
+        a,
+        b,
+        graph.candidate_paths(a, b, 5, 2.0, None, None),
+        5,
+        |kk| graph.candidate_paths(a, b, kk, 2.0, None, None),
+    );
     stats::add(6, _t.elapsed().as_nanos());
     if dist_cands.is_empty() {
         if compliant_fallback {
@@ -1183,8 +1257,16 @@ fn leg_fare_uncached(
             .map(|(i, c)| (c.1.join("\0"), i))
             .collect();
         let _t = std::time::Instant::now();
-        let proxy_cands =
-            graph.candidate_paths(a, b, 10, 1.5, weights.map(|w| w.as_slice()), Some(&weight_key));
+        let proxy_cands = dedup_expand(
+            graph,
+            a,
+            b,
+            graph.candidate_paths(a, b, 10, 1.5, weights.map(|w| w.as_slice()), Some(&weight_key)),
+            10,
+            |kk| {
+                graph.candidate_paths(a, b, kk, 1.5, weights.map(|w| w.as_slice()), Some(&weight_key))
+            },
+        );
         stats::add(6, _t.elapsed().as_nanos());
         for c in proxy_cands {
             if candidates.len() >= 16 {

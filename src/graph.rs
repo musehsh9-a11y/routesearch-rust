@@ -37,6 +37,10 @@ pub struct Graph {
     transitions_allow: HashMap<String, HashSet<String>>,
     same_road_pairs: HashSet<String>,
     cluster_of: HashMap<String, String>,
+    /// 双子ノード（隣接集合・km・route・parts が完全一致する次数>=2 の
+    /// ノード組。例: BANETSU-04/19、SANRIKU-05/06）の代表元への写像。
+    /// leg_fare の候補 dedup 署名に使う（TS graph.ts twinCanonical 同一）。
+    twin_canonical: HashMap<String, String>,
     node_ids: Vec<String>,
     idx_of: HashMap<String, usize, FxBuildHasher>,
     adj_flat_to: Vec<u32>,
@@ -108,6 +112,44 @@ impl Graph {
                 },
             );
         }
+
+        // 双子ノード検出（twin_canonical 参照）。ns 辺は adj に無いため、
+        // 解除前は双子にならず、解除で双子化した組も自動で拾う。
+        let twin_canonical = {
+            let mut by_sig: HashMap<String, Vec<String>> = HashMap::new();
+            for (n, entries) in &adj {
+                if entries.len() < 2 {
+                    continue;
+                }
+                let mut parts: Vec<String> = entries
+                    .iter()
+                    .map(|e| {
+                        let ps: Vec<String> = e
+                            .parts
+                            .iter()
+                            .map(|(km, cls, un)| {
+                                format!("{}:{:?}:{}", km.to_bits(), cls, un)
+                            })
+                            .collect();
+                        format!("{}\0{}\0{}\0{}", e.to, e.km.to_bits(), e.route, ps.join(","))
+                    })
+                    .collect();
+                parts.sort();
+                by_sig.entry(parts.join("\n")).or_default().push(n.clone());
+            }
+            let mut out = HashMap::new();
+            for group in by_sig.values() {
+                if group.len() < 2 {
+                    continue;
+                }
+                let mut g = group.clone();
+                g.sort();
+                for n in &g[1..] {
+                    out.insert(n.clone(), g[0].clone());
+                }
+            }
+            out
+        };
 
         // 施設クラスタ（'' 0km リンクの連結成分）
         let cluster_of = {
@@ -236,6 +278,7 @@ impl Graph {
             transitions_allow,
             same_road_pairs,
             cluster_of,
+            twin_canonical,
             node_ids,
             idx_of,
             adj_flat_to,
@@ -255,6 +298,20 @@ impl Graph {
 
     pub fn restricted_pairs_len(&self) -> usize {
         self.restricted_pairs.len()
+    }
+
+    /// 双子ノードを代表元に潰した候補署名（端点 a/b 自身は潰さない）
+    pub fn twin_signature(&self, path: &[String], a: &str, b: &str) -> String {
+        path.iter()
+            .map(|n| {
+                if n == a || n == b {
+                    n.as_str()
+                } else {
+                    self.twin_canonical.get(n).map(|s| s.as_str()).unwrap_or(n.as_str())
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\0")
     }
 
     pub fn path_uses_restricted_pair(&self, path: &[String]) -> bool {
