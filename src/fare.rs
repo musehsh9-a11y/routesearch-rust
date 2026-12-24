@@ -199,6 +199,95 @@ const SECTION_FARE_ROUTES: &[&str] = &[
     "HIROSHIMA_IWAKUNI",
 ];
 
+// 鶴岡JCTハーフJCTの国道7号経由（降りて乗り直し）分割。TS fare.ts の
+// ROUTE7_SPLIT_NODES と同一モデル。鶴岡JCT (NITTOKU-01) は山形方面⇔
+// 温海方面が通行不可で、公式案内は鶴岡IC (YAMAGATA-12) / 鶴岡西IC
+// (SUPP-FREE19-057) で降りて国道7号 (3.9km・0円) を経由し乗り直す形
+// （NEXCO東日本プレスリリース2012-02-22、山形県公式ページ令和7年
+// 9月26日時点。2026-12-25確認）。グラフ辺は route="ROUTE7"、
+// parts=[] の無料辺だが、単なる無料辺として前後の有料区間を1回の
+// 算式プールに混ぜるとターミナルチャージ・長距離逓減・10円丸めが
+// 1回分しか効かず公式の2区間合算より安くなるため、
+// composed_route_fare はこのホップで経路を料金区間に分割し、区間
+// ごとに独立に価格付けして合算する。無関係ODの近道として使われる
+// 場合も同じ分割が効く。深夜・休日割引は区間ごとに判定して合算し、
+// 区間に割引値が無い場合はその区間のETC通常料金を充てる（休日は
+// 軽・普通のみフォールバック、中型以上は全区間に登録値がある場合
+// のみ合算）。割引の時刻判定は既存モデルどおり出発条件バケットで
+// 全区間共通（区間ごとの通過時刻は未モデル化・未確認）。
+pub const ROUTE7_SPLIT_NODES: (&str, &str) = ("YAMAGATA-12", "SUPP-FREE19-057");
+
+pub fn is_route7_hop(from: &str, to: &str) -> bool {
+    let (a, b) = ROUTE7_SPLIT_NODES;
+    (from == a && to == b) || (from == b && to == a)
+}
+
+pub fn path_uses_route7(path: &[String]) -> bool {
+    path.windows(2).any(|w| is_route7_hop(&w[0], &w[1]))
+}
+
+/// 経路を国道7号ホップで料金区間（部分経路）に分割する。
+pub fn split_path_at_route7(path: &[String]) -> Vec<Vec<String>> {
+    let mut subs: Vec<Vec<String>> = Vec::new();
+    let mut cur: Vec<String> = if path.is_empty() {
+        Vec::new()
+    } else {
+        vec![path[0].clone()]
+    };
+    let mut split = false;
+    for i in 0..path.len().saturating_sub(1) {
+        if is_route7_hop(&path[i], &path[i + 1]) {
+            subs.push(cur);
+            cur = vec![path[i + 1].clone()];
+            split = true;
+        } else {
+            cur.push(path[i + 1].clone());
+        }
+    }
+    if !split {
+        return vec![path.to_vec()];
+    }
+    subs.push(cur);
+    subs
+}
+
+/// 分割区間の FareSet 合算（上記コメントの割引規則）。
+pub fn sum_split_fare_sets(legs: &[FareSet], vc: VehicleClass) -> FareSet {
+    fn sum_or_null(vals: &[Option<f64>]) -> Option<f64> {
+        if vals.iter().all(|v| v.is_some()) {
+            Some(vals.iter().map(|v| v.unwrap()).sum())
+        } else {
+            None
+        }
+    }
+    let holiday = {
+        let direct = sum_or_null(&legs.iter().map(|l| l.holiday).collect::<Vec<_>>());
+        if direct.is_some() {
+            direct
+        } else if vc != VehicleClass::Light && vc != VehicleClass::Ordinary {
+            None
+        } else {
+            sum_or_null(
+                &legs
+                    .iter()
+                    .map(|l| l.holiday.or(l.etc))
+                    .collect::<Vec<_>>(),
+            )
+        }
+    };
+    FareSet {
+        normal: sum_or_null(&legs.iter().map(|l| l.normal).collect::<Vec<_>>()),
+        etc: sum_or_null(&legs.iter().map(|l| l.etc).collect::<Vec<_>>()),
+        midnight: sum_or_null(
+            &legs
+                .iter()
+                .map(|l| l.midnight.or(l.etc))
+                .collect::<Vec<_>>(),
+        ),
+        holiday,
+    }
+}
+
 fn zone_of_hop(from: &str, to: &str) -> Option<&'static str> {
     const SAPPORO: &[(&str, &str)] = &[
         ("DOO-23", "DOO-39"),
@@ -304,6 +393,17 @@ pub fn composed_route_fare(
     steps: &[Step],
     vc: VehicleClass,
 ) -> FareSet {
+    // 鶴岡国道7号経由は降りて乗り直し＝料金区間の分割（TSと同一）。
+    let sub_paths = split_path_at_route7(path);
+    if sub_paths.len() > 1 {
+        let legs: Vec<FareSet> = sub_paths
+            .iter()
+            .map(|sub| {
+                composed_route_fare(store, graph, sub, &graph.path_steps(sub), vc)
+            })
+            .collect();
+        return sum_split_fare_sets(&legs, vc);
+    }
     if overlaps_triton(steps) || overlaps_fixed(steps) || overlaps_iwakuni(steps) {
         return route_fare(steps, vc, TERMINAL);
     }
@@ -1007,6 +1107,14 @@ struct EndpointDir<'a> {
     etc_only: bool,
 }
 
+/// 国道7号辺を禁止した制限準拠最短路（方向ゲートの代替路用、TS同一）。
+fn route7_banned_shortest(graph: &Graph, a: &str, b: &str) -> Option<(f64, Vec<String>)> {
+    let (x, y) = ROUTE7_SPLIT_NODES;
+    let banned: std::collections::HashSet<String> =
+        [format!("{x}\0{y}"), format!("{y}\0{x}")].into_iter().collect();
+    graph.shortest_path_banned_edges_compliant(a, b, &banned)
+}
+
 fn compliant_shortest_leg(
     store: &Store,
     graph: &Graph,
@@ -1017,6 +1125,22 @@ fn compliant_shortest_leg(
     endpoint_dir: EndpointDir,
 ) -> Option<LegResult> {
     let (dist, path) = graph.shortest_path(a, b)?;
+    // 鶴岡国道7号方向ゲート: 新規辺を使う最短路が端点方向に反する
+    // 場合は国道7号なしの準拠代替路に差し替える（TS同一）。
+    let (dist, path) = if path_uses_route7(&path)
+        && (endpoint_dir
+            .entry_peer
+            .map(|peer| !entry_dir_ok(store, a, &path, Some(peer)))
+            .unwrap_or(false)
+            || endpoint_dir
+                .exit_peer
+                .map(|peer| !exit_dir_ok(store, b, &path, Some(peer)))
+                .unwrap_or(false))
+    {
+        route7_banned_shortest(graph, a, b)?
+    } else {
+        (dist, path)
+    };
     // FIX70: fallback=false では端点方向判定をしない (.68 挙動)。
     if fallback {
         if let Some(peer) = endpoint_dir.entry_peer {
@@ -1079,10 +1203,8 @@ fn leg_fare(
     use std::cell::RefCell;
     thread_local! {
         // FIX70: キャッシュキーに fallback と peer を含める。
-        // fallback=false では結果は端点方向指定に依存しないため
-        // peer を None に正規化して共有する。fallback=true では
-        // peer 符号で結果が変わり得るため peer そのものをキーに
-        // 入れる（再試行対象は allowlist のみで件数は限られる）。
+        // 鶴岡国道7号方向ゲートは fallback=false でも peer に依存する
+        // ため、peer は常にキーに入れる。
         static LEG_CACHE: RefCell<HashMap<(String, String, u8, bool, bool, bool, Option<String>, Option<String>, bool), Option<LegResult>, crate::types::FxBuildHasher>> =
             RefCell::new(HashMap::default());
     }
@@ -1093,16 +1215,8 @@ fn leg_fare(
         fare_candidates,
         compliant_fallback,
         fallback,
-        if fallback {
-            endpoint_dir.entry_peer.map(|p| p.to_string())
-        } else {
-            None
-        },
-        if fallback {
-            endpoint_dir.exit_peer.map(|p| p.to_string())
-        } else {
-            None
-        },
+        endpoint_dir.entry_peer.map(|p| p.to_string()),
+        endpoint_dir.exit_peer.map(|p| p.to_string()),
         endpoint_dir.etc_only,
     );
     if let Some(hit) = LEG_CACHE.with(|c| c.borrow().get(&key).cloned()) {
@@ -1243,7 +1357,24 @@ fn leg_fare_uncached(
             let mut dist = leg_dist_km(store, graph, a, b, pair.d);
             let mut steps: Vec<Step> = Vec::new();
             if let Some(g) = graph {
-                if let Some((sp_dist, sp_path)) = g.shortest_path(a, b) {
+                let sp = g.shortest_path(a, b).and_then(|(d, pth)| {
+                    // 鶴岡国道7号方向ゲート（表示経路、TS同一）
+                    if path_uses_route7(&pth)
+                        && (endpoint_dir
+                            .entry_peer
+                            .map(|peer| !entry_dir_ok(store, a, &pth, Some(peer)))
+                            .unwrap_or(false)
+                            || endpoint_dir
+                                .exit_peer
+                                .map(|peer| !exit_dir_ok(store, b, &pth, Some(peer)))
+                                .unwrap_or(false))
+                    {
+                        route7_banned_shortest(g, a, b).or(Some((d, pth)))
+                    } else {
+                        Some((d, pth))
+                    }
+                });
+                if let Some((sp_dist, sp_path)) = sp {
                     path = sp_path.clone();
                     dist = js_round(sp_dist * 10.0) / 10.0;
                     if dist <= 0.0 {
@@ -1414,6 +1545,13 @@ fn leg_fare_uncached(
         for cand in cands {
             // FIX69: 端点方向に反する候補は除外し、次の候補を試す。
             if !dir_ok_path(&cand.1) {
+                *saw_dir_invalid = true;
+                continue;
+            }
+            // 鶴岡国道7号方向ゲート: 新規辺を使う候補は端点方向に
+            // 適合する場合のみ採用対象にする（TS同一。方向違反候補が
+            // 最安化して全体が無回答化する副作用を防ぐ）。
+            if path_uses_route7(&cand.1) && !gate_dir_ok_path(&cand.1) {
                 *saw_dir_invalid = true;
                 continue;
             }
@@ -3869,7 +4007,14 @@ fn get_fare_inner(
             let mut steps: Vec<Step> = Vec::new();
             let mut graph_dist = 0.0;
             if let Some(g) = graph {
-                if let Some((sp_dist, sp_path)) = g.shortest_path(from, to) {
+                let sp = g.shortest_path(from, to).and_then(|(d, pth)| {
+                    if path_uses_route7(&pth) && !endpoint_dir_ok(store, from, to, &pth) {
+                        route7_banned_shortest(g, from, to).or(Some((d, pth)))
+                    } else {
+                        Some((d, pth))
+                    }
+                });
+                if let Some((sp_dist, sp_path)) = sp {
                     passed = sp_path
                         .iter()
                         .map(|id| (id.clone(), node_name(store, graph, id)))
@@ -3966,7 +4111,16 @@ fn get_fare_inner(
                             (to.to_string(), node_name(store, graph, to)),
                         ];
                         if let Some(g) = graph {
-                            if let Some((sp_dist, sp_path)) = g.shortest_path(from, to) {
+                            let sp = g.shortest_path(from, to).and_then(|(d, pth)| {
+                                if path_uses_route7(&pth)
+                                    && !endpoint_dir_ok(store, from, to, &pth)
+                                {
+                                    route7_banned_shortest(g, from, to).or(Some((d, pth)))
+                                } else {
+                                    Some((d, pth))
+                                }
+                            });
+                            if let Some((sp_dist, sp_path)) = sp {
                                 distance = js_round(sp_dist * 10.0) / 10.0;
                                 passed = sp_path
                                     .iter()
