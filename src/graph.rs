@@ -54,6 +54,7 @@ pub struct Graph {
     entry_count: usize,
     edge_first: HashMap<usize, (usize, AdjEntry), FxBuildHasher>,
     candidate_cache: Mutex<IndexMap<String, Vec<CandidatePath>, FxBuildHasher>>,
+    iwakuni_banned: Mutex<Option<HashSet<String>>>,
     shortest_cache: Mutex<IndexMap<String, Option<(f64, Vec<String>)>, FxBuildHasher>>,
 }
 
@@ -292,6 +293,7 @@ impl Graph {
             entry_count,
             edge_first,
             candidate_cache: Mutex::new(IndexMap::default()),
+            iwakuni_banned: Mutex::new(None),
             shortest_cache: Mutex::new(IndexMap::default()),
         }
     }
@@ -1307,7 +1309,50 @@ impl Graph {
         Some((dist, path))
     }
 
+    /// P4a対処段階3: 指定辺を禁止し、かつ方向制約ペアに触れない最短路
+    /// （TS graph.ts shortestPathBannedEdgesCompliant 同一）。
+    pub fn shortest_path_banned_edges_compliant(
+        &self,
+        a: &str,
+        b: &str,
+        banned_edges: &HashSet<String>,
+    ) -> Option<(f64, Vec<String>)> {
+        let (dist, path) = self.dijkstra_path(a, b, &HashSet::new(), banned_edges, None);
+        let path = path?;
+        if !self.path_uses_restricted_pair(&path) {
+            return Some((dist, path));
+        }
+        self.dijkstra_path_restricted_banned(a, b, banned_edges)
+    }
+
+    /// 岩国区間と重なるホップ（有向辺 `u\0v`）の集合（キャッシュ）。
+    pub fn iwakuni_banned_edges(&self) -> HashSet<String> {
+        if let Some(hit) = self.iwakuni_banned.lock().unwrap().as_ref() {
+            return hit.clone();
+        }
+        let mut banned = HashSet::new();
+        for (u, entries) in &self.adj {
+            for e in entries {
+                let steps = self.path_steps(&[u.clone(), e.to.clone()]);
+                if crate::fixed::iwakuni_split(&steps).is_some() {
+                    banned.insert(format!("{u}\0{}", e.to));
+                }
+            }
+        }
+        *self.iwakuni_banned.lock().unwrap() = Some(banned.clone());
+        banned
+    }
+
     fn dijkstra_path_restricted(&self, a: &str, b: &str) -> Option<(f64, Vec<String>)> {
+        self.dijkstra_path_restricted_banned(a, b, &HashSet::new())
+    }
+
+    fn dijkstra_path_restricted_banned(
+        &self,
+        a: &str,
+        b: &str,
+        banned_edges: &HashSet<String>,
+    ) -> Option<(f64, Vec<String>)> {
         let mut edge_index: IndexMap<String, usize> = IndexMap::new();
         for k in &self.restricted_edges {
             let i = edge_index.len();
@@ -1350,6 +1395,9 @@ impl Graph {
             }
             if let Some(entries) = self.adj.get(&s.node) {
                 for e in entries.clone() {
+                    if banned_edges.contains(&format!("{}\0{}", s.node, e.to)) {
+                        continue;
+                    }
                     let k = edge_key(&s.node, &e.to);
                     let nmask = match edge_index.get(&k) {
                         Some(&idx) => s.mask | (1i64 << idx),

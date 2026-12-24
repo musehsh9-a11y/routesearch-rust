@@ -1446,7 +1446,7 @@ fn leg_fare_uncached(
             }
         }
     }
-    let (fares, cand) = match best {
+    let (mut fares, cand) = match best {
         Some(b) => b,
         None => {
             if compliant_fallback {
@@ -1457,6 +1457,41 @@ fn leg_fare_uncached(
             return None;
         }
     };
+    // 岩国上限（P4a対処段階3、TS fare.ts legFare 同一意味論）:
+    // 公式の複数経路特例。選択経路が広島岩国道路区間を含む場合、
+    // 岩国辺を禁止した制限準拠最短路を価格付けし、最短距離の2倍
+    // 以内かつ端点方向適合ならスロットごとに安い方で上限する。
+    // 表示経路・距離は選択経路のまま。直接 OD leg のみ。
+    if fare_candidates
+        && endpoint_dir.entry_peer.is_some()
+        && endpoint_dir.exit_peer.is_some()
+        && overlaps_iwakuni(&graph.path_steps(&cand.1))
+    {
+        let banned = graph.iwakuni_banned_edges();
+        if let (Some((alt_dist, alt_path)), Some((shortest_dist, _))) = (
+            graph.shortest_path_banned_edges_compliant(a, b, &banned),
+            graph.shortest_path(a, b),
+        ) {
+            if alt_dist <= 2.0 * shortest_dist + 1e-9 && gate_dir_ok_path(&alt_path) {
+                let alt_steps = graph.path_steps(&alt_path);
+                let alt_fares = composed_route_fare(store, graph, &alt_path, &alt_steps, vc);
+                if alt_fares.normal.is_some() {
+                    for (cur, cap) in [
+                        (&mut fares.normal, alt_fares.normal),
+                        (&mut fares.etc, alt_fares.etc),
+                        (&mut fares.midnight, alt_fares.midnight),
+                        (&mut fares.holiday, alt_fares.holiday),
+                    ] {
+                        if let (Some(c), Some(cap)) = (*cur, cap) {
+                            if cap < c {
+                                *cur = Some(cap);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     Some(LegResult {
         fares,
         dist: js_round(cand.0 * 10.0) / 10.0,
