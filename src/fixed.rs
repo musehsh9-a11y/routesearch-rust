@@ -666,3 +666,120 @@ pub fn iwakuni_holiday(steps: &[Step], vc: VehicleClass) -> Option<f64> {
     };
     Some(base + round10(f.e * 0.7))
 }
+
+// ---------------------------------------------------------------- 深川留萌道 (S)
+// fixed.ts の深川留萌道均一区間モデルの移植。深川JCT—深川西IC 4.4km は
+// 一般有料道路の均一料金（税込 軽100/普通160/中型210/大型260/特大420円。
+// 現行公式料金表PDFでは直接確認できておらず、公表ペア35件と公式料金
+// 検索の対象4件からの逆算。詳細は TS fixed.ts のコメント参照）。
+// 深夜・休日は合計額×0.7（公表ペア35件で裏付け）。
+pub const FUKAGAWA_FLAT: [f64; 5] = [100.0, 160.0, 210.0, 260.0, 420.0];
+
+pub struct FukagawaSplit {
+    pub rest: Vec<Segment>,
+    pub count: usize,
+}
+
+fn is_fukagawa_step(s: &Step) -> bool {
+    &*s.route == "FUKAGAWA_RUMOI"
+        && ((&*s.from_fac == "深川JCT" && &*s.to_fac == "深川西")
+            || (&*s.from_fac == "深川西" && &*s.to_fac == "深川JCT"))
+}
+
+pub fn fukagawa_split(steps: &[Step]) -> Option<FukagawaSplit> {
+    let mut rest = Vec::new();
+    let mut count = 0usize;
+    for s in steps {
+        if is_fukagawa_step(s) {
+            count += 1;
+        } else {
+            rest.push(Segment {
+                km: s.km,
+                cls: s.cls,
+                route: Some(s.route.clone()),
+            });
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    Some(FukagawaSplit { rest, count })
+}
+
+pub fn overlaps_fukagawa(steps: &[Step]) -> bool {
+    steps.iter().any(is_fukagawa_step)
+}
+
+pub fn fukagawa_normal(steps: &[Step], vc: VehicleClass, etc: bool) -> Option<f64> {
+    let sp = fukagawa_split(steps)?;
+    let base = if !sp.rest.is_empty() {
+        base_fare(&sp.rest, vc, etc, TERMINAL)
+    } else {
+        0.0
+    };
+    Some(base + FUKAGAWA_FLAT[vc.idx()] * sp.count as f64)
+}
+
+pub fn fukagawa_midnight(steps: &[Step], vc: VehicleClass) -> Option<f64> {
+    fukagawa_normal(steps, vc, true).map(|total| round10(total * 0.7))
+}
+
+pub fn fukagawa_holiday(steps: &[Step], vc: VehicleClass) -> Option<f64> {
+    if vc != VehicleClass::Light && vc != VehicleClass::Ordinary {
+        return None;
+    }
+    fukagawa_normal(steps, vc, true).map(|total| round10(total * 0.7))
+}
+
+#[cfg(test)]
+mod fukagawa_tests {
+    use super::*;
+    use crate::types::RateClass;
+    use std::sync::Arc;
+
+    fn step(km: f64, route: &str, from: &str, to: &str) -> Step {
+        Step {
+            km,
+            cls: RateClass::Normal,
+            route: Arc::from(route),
+            from_fac: Arc::from(from),
+            to_fac: Arc::from(to),
+        }
+    }
+
+    #[test]
+    fn pippu_to_fukagawa_nishi_ordinary() {
+        let steps = vec![
+            step(10.7, "DOO", "比布JCT", "旭川北"),
+            step(8.5, "DOO", "旭川北", "旭川鷹栖"),
+            step(26.7, "DOO", "旭川鷹栖", "深川"),
+            step(5.1, "DOO", "深川", "深川JCT"),
+            step(4.4, "FUKAGAWA_RUMOI", "深川JCT", "深川西"),
+        ];
+        assert!(overlaps_fukagawa(&steps));
+        assert_eq!(fukagawa_normal(&steps, VehicleClass::Ordinary, false), Some(1710.0));
+        assert_eq!(fukagawa_midnight(&steps, VehicleClass::Ordinary), Some(1200.0));
+        assert_eq!(fukagawa_holiday(&steps, VehicleClass::Ordinary), Some(1200.0));
+    }
+
+    #[test]
+    fn fukagawa_to_chippubetsu_extra_large() {
+        let steps = vec![
+            step(5.1, "DOO", "深川", "深川JCT"),
+            step(4.4, "FUKAGAWA_RUMOI", "深川JCT", "深川西"),
+        ];
+        assert_eq!(fukagawa_normal(&steps, VehicleClass::ExtraLarge, false), Some(960.0));
+        assert_eq!(fukagawa_midnight(&steps, VehicleClass::ExtraLarge), Some(670.0));
+        assert_eq!(fukagawa_holiday(&steps, VehicleClass::ExtraLarge), None);
+    }
+
+    #[test]
+    fn section_only_is_flat() {
+        let steps = vec![step(4.4, "FUKAGAWA_RUMOI", "深川JCT", "深川西")];
+        assert_eq!(fukagawa_normal(&steps, VehicleClass::Light, false), Some(100.0));
+        assert_eq!(fukagawa_normal(&steps, VehicleClass::Ordinary, false), Some(160.0));
+        assert_eq!(fukagawa_normal(&steps, VehicleClass::Medium, false), Some(210.0));
+        assert_eq!(fukagawa_normal(&steps, VehicleClass::Large, false), Some(260.0));
+        assert_eq!(fukagawa_normal(&steps, VehicleClass::ExtraLarge, false), Some(420.0));
+    }
+}

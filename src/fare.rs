@@ -166,6 +166,16 @@ pub fn route_fare(steps: &[Step], vc: VehicleClass, terminal: f64) -> FareSet {
             holiday: iwakuni_holiday(steps, vc),
         };
     }
+    if overlaps_fukagawa(steps) {
+        // 深川留萌道均一区間（深川JCT—深川西 4.4km）の分割モデル。
+        // 他 atom と重なる経路は composed_route_fare 側で atom 合成する。
+        return FareSet {
+            normal: fukagawa_normal(steps, vc, false),
+            etc: fukagawa_normal(steps, vc, true),
+            midnight: fukagawa_midnight(steps, vc),
+            holiday: fukagawa_holiday(steps, vc),
+        };
+    }
     formula_fare(&segs, vc, terminal)
 }
 
@@ -210,6 +220,11 @@ fn zone_of_hop(from: &str, to: &str) -> Option<&'static str> {
         || (from == "SUPP-FREE19-081" && to == "TWN-KYUSHU_MINAMI-32")
     {
         return Some("nobeoka");
+    }
+    if (from == "SUPP-J33-30" && to == "FUKAGAWA_RUMOI-01")
+        || (from == "FUKAGAWA_RUMOI-01" && to == "SUPP-J33-30")
+    {
+        return Some("fukagawa");
     }
     None
 }
@@ -416,6 +431,11 @@ pub fn composed_route_fare(
             Unit::Pool(segs) => base_pool.extend_from_slice(&segs),
         }
     }
+    if atoms.len() == 1 && atoms[0].kind == AtomKind::Zone && atoms[0].zone == Some("fukagawa") {
+        // 深川均一区間だけの経路は分割モデルで評価する
+        // (深夜・休日は合計額×0.7。atom 合成の別丸めでは公表ペアとずれる)。
+        return route_fare(steps, vc, TERMINAL);
+    }
     if atoms.is_empty() {
         return route_fare(
             &matrix_corrected_steps(
@@ -461,6 +481,21 @@ pub fn composed_route_fare(
     let mut covered: Vec<Option<Covered>> = vec![None; final_atoms.len()];
     let mut zone_fares: HashMap<&'static str, Option<PairFare>> = HashMap::new();
     for (i, atom) in final_atoms.iter().enumerate() {
+        if atom.kind == AtomKind::Zone && atom.zone == Some("fukagawa") {
+            // 深川均一料金はコード表 (fixed.rs)。連続通過分はホップ数だけ加算。
+            let flat = FUKAGAWA_FLAT[vc.idx()] * atom.segs.len().max(1) as f64;
+            covered[i] = Some(Covered {
+                n: Some(flat),
+                e: Some(flat),
+                m: Some(round10(flat * 0.7)),
+                h: if vc == VehicleClass::Light || vc == VehicleClass::Ordinary {
+                    Some(round10(flat * 0.7))
+                } else {
+                    None
+                },
+            });
+            continue;
+        }
         let pair: Option<PairFare> = if prefetched[i].is_some() {
             prefetched[i]
         } else if atom.kind == AtomKind::Zone {
