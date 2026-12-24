@@ -1030,10 +1030,35 @@ impl Graph {
         weights: Option<&[f64]>,
         weight_key: Option<&str>,
     ) -> Vec<CandidatePath> {
+        self.candidate_paths_banned(a, b, k, max_ratio, weights, weight_key, &[])
+    }
+
+    /// ETC16: 禁止辺（edge_key 形式、無向）を除いた候補生成（TS
+    /// candidatePaths bannedEdgeKeys 同一意味論）。
+    pub fn candidate_paths_banned(
+        &self,
+        a: &str,
+        b: &str,
+        k: usize,
+        max_ratio: f64,
+        weights: Option<&[f64]>,
+        weight_key: Option<&str>,
+        banned_edge_keys: &[String],
+    ) -> Vec<CandidatePath> {
+        let banned_tag = if banned_edge_keys.is_empty() {
+            String::new()
+        } else {
+            let mut sorted: Vec<&String> = banned_edge_keys.iter().collect();
+            sorted.sort();
+            format!(
+                "\0banned:{}",
+                sorted.iter().map(|x| x.as_str()).collect::<Vec<_>>().join(",")
+            )
+        };
         let cache_key: Option<String> = if weights.is_none() {
-            Some(format!("{a}\0{b}\0{k}\0{}\0km", js_num(max_ratio)))
+            Some(format!("{a}\0{b}\0{k}\0{}\0km{banned_tag}", js_num(max_ratio)))
         } else if let Some(wk) = weight_key {
-            Some(format!("{a}\0{b}\0{k}\0{}\0{wk}", js_num(max_ratio)))
+            Some(format!("{a}\0{b}\0{k}\0{}\0{wk}{banned_tag}", js_num(max_ratio)))
         } else {
             None
         };
@@ -1042,7 +1067,7 @@ impl Graph {
                 return hit.clone();
             }
         }
-        let result = self.candidate_paths_inner(a, b, k, max_ratio, weights, weight_key);
+        let result = self.candidate_paths_inner(a, b, k, max_ratio, weights, weight_key, banned_edge_keys);
         if let Some(key) = cache_key {
             let mut cache = self.candidate_cache.lock().unwrap();
             if cache.len() >= 60000 {
@@ -1053,6 +1078,26 @@ impl Graph {
         result
     }
 
+    /// ETC16: 禁止辺（無向 edge_key）を除いた制限準拠最短路。
+    fn compliant_shortest_banned(
+        &self,
+        a: &str,
+        b: &str,
+        banned_edge_keys: &[String],
+    ) -> Option<(f64, Vec<String>)> {
+        if banned_edge_keys.is_empty() {
+            return self.shortest_path(a, b);
+        }
+        let mut directed: HashSet<String> = HashSet::new();
+        for key in banned_edge_keys {
+            if let Some(sep) = key.find('\0') {
+                directed.insert(key.clone());
+                directed.insert(format!("{}\0{}", &key[sep + 1..], &key[..sep]));
+            }
+        }
+        self.shortest_path_banned_edges_compliant(a, b, &directed)
+    }
+
     fn candidate_paths_inner(
         &self,
         a: &str,
@@ -1061,12 +1106,14 @@ impl Graph {
         max_ratio: f64,
         weights: Option<&[f64]>,
         weight_key: Option<&str>,
+        banned_edge_keys: &[String],
     ) -> Vec<CandidatePath> {
+        let banned_refs: Vec<&str> = banned_edge_keys.iter().map(|x| x.as_str()).collect();
         let h = self
             .idx_of
             .get(b)
             .map(|&bi| self.dist_to(bi, weights, weight_key));
-        let mut paths = self.k_shortest(a, b, k, weights, h.as_ref().map(|rc| rc.as_slice()));
+        let mut paths = self.k_shortest_banned(a, b, k, weights, h.as_ref().map(|rc| rc.as_slice()), &banned_refs);
         if paths.is_empty() {
             return Vec::new();
         }
@@ -1074,7 +1121,7 @@ impl Graph {
         if !self.restricted_pairs.is_empty()
             && paths.iter().any(|(_, p)| self.path_uses_restricted_pair(p))
         {
-            let raw40 = self.k_shortest(a, b, 40, weights, h.as_ref().map(|rc| rc.as_slice()));
+            let raw40 = self.k_shortest_banned(a, b, 40, weights, h.as_ref().map(|rc| rc.as_slice()), &banned_refs);
             paths = raw40
                 .iter()
                 .filter(|(_, p)| !self.path_uses_restricted_pair(p))
@@ -1125,7 +1172,7 @@ impl Graph {
                     } else if weights.is_none() {
                         // 準拠最短路は倍率枠外でも pool に入れる（FIX62
                         // フォールバック料金を上回らない保証。TS 同一）。
-                        if let Some(sp) = self.shortest_path(a, b) {
+                        if let Some(sp) = self.compliant_shortest_banned(a, b, banned_edge_keys) {
                             if pool_seen.insert(sp.1.clone()) {
                                 pool.push(sp.clone());
                             }
@@ -1136,13 +1183,15 @@ impl Graph {
                     }
                     for (k1, k2) in &involved {
                         for banned in [k1.as_str(), k2.as_str()] {
+                            let mut gen_banned: Vec<&str> = banned_refs.clone();
+                            gen_banned.push(banned);
                             let gen = self.k_shortest_banned(
                                 a,
                                 b,
                                 k,
                                 weights,
                                 h.as_ref().map(|rc| rc.as_slice()),
-                                &[banned],
+                                &gen_banned,
                             );
                             for p in gen {
                                 if self.path_uses_restricted_pair(&p.1) {
@@ -1194,7 +1243,7 @@ impl Graph {
                 if weights.is_some() {
                     return Vec::new();
                 }
-                let sp = match self.shortest_path(a, b) {
+                let sp = match self.compliant_shortest_banned(a, b, banned_edge_keys) {
                     Some(sp) => sp,
                     None => return Vec::new(),
                 };

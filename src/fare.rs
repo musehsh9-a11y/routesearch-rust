@@ -967,6 +967,9 @@ fn endpoint_dir_ok(store: &Store, from_id: &str, to_id: &str, path: &[String]) -
 struct EndpointDir<'a> {
     entry_peer: Option<&'a str>,
     exit_peer: Option<&'a str>,
+    // ETC16: 通常料金抑制が計算前に確定する ETC専用端点ODか
+    // （TS EndpointDir.etcOnly 同一意味論）。
+    etc_only: bool,
 }
 
 fn compliant_shortest_leg(
@@ -1045,7 +1048,7 @@ fn leg_fare(
         // peer を None に正規化して共有する。fallback=true では
         // peer 符号で結果が変わり得るため peer そのものをキーに
         // 入れる（再試行対象は allowlist のみで件数は限られる）。
-        static LEG_CACHE: RefCell<HashMap<(String, String, u8, bool, bool, bool, Option<String>, Option<String>), Option<LegResult>, crate::types::FxBuildHasher>> =
+        static LEG_CACHE: RefCell<HashMap<(String, String, u8, bool, bool, bool, Option<String>, Option<String>, bool), Option<LegResult>, crate::types::FxBuildHasher>> =
             RefCell::new(HashMap::default());
     }
     let key = (
@@ -1065,6 +1068,7 @@ fn leg_fare(
         } else {
             None
         },
+        endpoint_dir.etc_only,
     );
     if let Some(hit) = LEG_CACHE.with(|c| c.borrow().get(&key).cloned()) {
         return hit;
@@ -1443,6 +1447,94 @@ fn leg_fare_uncached(
                         );
                     }
                 }
+            }
+        }
+    }
+    // ETC16: ETC専用端点ODで初期候補が岩国区間または山口南―湯田
+    // 辺を使う場合、その辺を禁止した生成を和集合する（TS fare.ts
+    // legFare 同一意味論。追加候補は p3_added として既存採用ゲート
+    // を通し、従来回答が無い場合は発動しない）。
+    if fare_candidates
+        && endpoint_dir.entry_peer.is_some()
+        && endpoint_dir.exit_peer.is_some()
+        && endpoint_dir.etc_only
+        && best.is_some()
+    {
+        let iwakuni = graph.iwakuni_banned_edges();
+        let uses_banned = |path: &[String]| -> bool {
+            path.windows(2).any(|w| {
+                let key = format!("{}\0{}", w[0], w[1]);
+                iwakuni.contains(&key)
+                    || key == "TWN-YAMAGUCHI-09\0TWN-YAMAGUCHI-19"
+                    || key == "TWN-YAMAGUCHI-19\0TWN-YAMAGUCHI-09"
+            })
+        };
+        if candidates.iter().any(|c| uses_banned(&c.1)) {
+            let mut banned: Vec<String> = Vec::new();
+            for key in &iwakuni {
+                if let Some(sep) = key.find('\0') {
+                    let (u, v) = (&key[..sep], &key[sep + 1..]);
+                    let ek = if u < v {
+                        key.clone()
+                    } else {
+                        format!("{v}\0{u}")
+                    };
+                    if !banned.contains(&ek) {
+                        banned.push(ek);
+                    }
+                }
+            }
+            banned.push("TWN-YAMAGUCHI-09\0TWN-YAMAGUCHI-19".to_string());
+            let weights = store.proxy_weights.as_ref().map(|w| &w[vc.idx()]);
+            let weight_key = format!("proxy:{}", vc.name());
+            let banned_dist = dedup_expand(
+                graph,
+                a,
+                b,
+                graph.candidate_paths_banned(a, b, 5, 2.0, None, None, &banned),
+                5,
+                |kk| graph.candidate_paths_banned(a, b, kk, 2.0, None, None, &banned),
+            );
+            let banned_proxy = dedup_expand(
+                graph,
+                a,
+                b,
+                graph.candidate_paths_banned(
+                    a,
+                    b,
+                    10,
+                    1.5,
+                    weights.map(|w| w.as_slice()),
+                    Some(&weight_key),
+                    &banned,
+                ),
+                10,
+                |kk| {
+                    graph.candidate_paths_banned(
+                        a,
+                        b,
+                        kk,
+                        1.5,
+                        weights.map(|w| w.as_slice()),
+                        Some(&weight_key),
+                        &banned,
+                    )
+                },
+            );
+            let mut seen: HashSet<String> =
+                candidates.iter().map(|c| c.1.join("\0")).collect();
+            let mut extra: Vec<CandidatePath> = Vec::new();
+            for c in banned_dist.into_iter().chain(banned_proxy.into_iter()) {
+                if !seen.insert(c.1.join("\0")) {
+                    continue;
+                }
+                extra.push((graph.path_distance(&c.1), c.1, true));
+                if extra.len() >= 16 {
+                    break;
+                }
+            }
+            if !extra.is_empty() {
+                price_candidates(&extra, &mut priced, &mut best, &mut saw_dir_invalid);
             }
         }
     }
@@ -2050,6 +2142,7 @@ fn compose_run(
                         } else {
                             None
                         },
+                        etc_only: false,
                     },
                 )?;
                 return Some(CompLeg::new(leg, u, v));
@@ -3251,6 +3344,7 @@ fn kv_price_path(
                     EndpointDir {
                         entry_peer: if a == from { Some(to) } else { None },
                         exit_peer: if b == to { Some(from) } else { None },
+                        etc_only: false,
                     },
                 );
                 // FIX70: 実経路価格付け代替は fallback=true のみ。
@@ -3690,6 +3784,8 @@ fn get_fare_inner(
     to: &str,
     vc: VehicleClass,
     fallback: bool,
+    // ETC16: 直接 leg の辺禁止生成の発動条件（TS 同一）。
+    etc_only: bool,
 ) -> FareResult {
     let known_from = store.meta.node_by_id.contains_key(from)
         || graph.map(|g| g.node_meta.contains_key(from)).unwrap_or(false);
@@ -3939,6 +4035,7 @@ fn get_fare_inner(
                                 EndpointDir {
                                     entry_peer: if ga.0 == from { Some(to) } else { None },
                                     exit_peer: if gb.0 == to { Some(from) } else { None },
+                                    etc_only: false,
                                 },
                             ) {
                                 Some(l) => l,
@@ -4109,6 +4206,7 @@ fn get_fare_inner(
             EndpointDir {
                 entry_peer: Some(to),
                 exit_peer: Some(from),
+                etc_only,
             },
         );
         stats::add(0, _t.elapsed().as_nanos());
@@ -4246,7 +4344,7 @@ fn get_fare_checked_attempt(
     fallback: bool,
 ) -> (FareResult, bool) {
     if from == to {
-        return (get_fare_inner(store, graph, from, to, vc, fallback), false);
+        return (get_fare_inner(store, graph, from, to, vc, fallback, false), false);
     }
     let meta_of = |id: &str| {
         store
@@ -4325,7 +4423,19 @@ fn get_fare_checked_attempt(
         return (FareResult::Err(reason), true);
     }
 
-    let result = get_fare_inner(store, graph, from, to, vc, fallback);
+    // ETC16: 抑制判定と揃えた前倒し判定（TS 同一）。
+    let peer_sign = entry_sign;
+    let etc_only_hint = from_meta.map(|m| m.entry.as_deref()) == Some(Some("etc"))
+        || to_meta.map(|m| m.exit.as_deref()) == Some(Some("etc"))
+        || matches!(
+            (from_meta.and_then(|m| m.entry_etc_dir), peer_sign),
+            (Some(dir), Some(sign)) if sign as f64 == dir
+        )
+        || matches!(
+            (to_meta.and_then(|m| m.exit_etc_dir), peer_sign),
+            (Some(dir), Some(sign)) if sign as f64 == dir
+        );
+    let result = get_fare_inner(store, graph, from, to, vc, fallback, etc_only_hint);
     let mut body = match result {
         FareResult::Ok(b) => b,
         FareResult::Err(reason) => {
