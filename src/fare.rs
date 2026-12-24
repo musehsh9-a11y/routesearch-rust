@@ -1107,6 +1107,11 @@ fn dedup_expand<F: FnMut(usize) -> Vec<CandidatePath>>(
     k: usize,
     mut gen: F,
 ) -> Vec<CandidatePath> {
+    // 先行投入候補（深川+岩国上限のみ）: 双子dedupは無効（会津坂下対策の
+    // 必要性が消え、公式照合未完了のため保留）。
+    let _ = &mut gen;
+    return initial;
+    #[allow(unreachable_code)]
     let sigs: HashSet<String> = initial
         .iter()
         .map(|c| graph.twin_signature(&c.1, a, b))
@@ -1454,7 +1459,9 @@ fn leg_fare_uncached(
     // 辺を使う場合、その辺を禁止した生成を和集合する（TS fare.ts
     // legFare 同一意味論。追加候補は p3_added として既存採用ゲート
     // を通し、従来回答が無い場合は発動しない）。
-    if fare_candidates
+    // 先行投入候補: ETC16対処は山口解除と一緒に移すため無効。
+    if false
+        && fare_candidates
         && endpoint_dir.entry_peer.is_some()
         && endpoint_dir.exit_peer.is_some()
         && endpoint_dir.etc_only

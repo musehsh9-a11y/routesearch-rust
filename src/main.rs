@@ -27,7 +27,7 @@ use types::VEHICLE_CLASSES;
 
 // エンジン版。計算結果に影響し得る変更を入れたら必ず上げること。
 // manifest に記録され、再開判定で照合される（旧版の結果を再利用しない）。
-const ENGINE_VERSION: &str = "rsfare-7"; // P3+ゲート/双子dedup/岩国上限/ETC16
+const ENGINE_VERSION: &str = "rsfare-8"; // 深川解除+岩国上限のみ（P3和集合/dedup/ETC16無効、ゲート残置）
 
 fn parse_args(args: &[String]) -> (Vec<String>, HashMap<String, String>, HashSet<String>) {
     let mut positional = Vec::new();

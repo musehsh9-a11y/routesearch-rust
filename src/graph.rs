@@ -1132,7 +1132,9 @@ impl Graph {
             // candidatePathsInner と同一意味論）。候補が足りている
             // ペアでは発動せず回答は不変。戻り値は従来の最終候補集合の
             // 上位集合になるよう構成する。
-            if paths.len() < k {
+            // 先行投入候補（深川+岩国上限のみ）: P3和集合生成は無効。
+            // 鶴岡JCT制限反映後にP4bと一緒に入れる。採用ゲート自体は残す。
+            if false && paths.len() < k {
                 let involved: Vec<&(String, String)> = self
                     .restricted_pairs
                     .iter()
