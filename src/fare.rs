@@ -4510,19 +4510,309 @@ fn get_fare_wrapper(store: &Store, graph: Option<&Graph>, from: &str, to: &str, 
 /// 無回答のまま（315,029件の迂回回答化をしない）。
 fn get_fare_checked(store: &Store, graph: Option<&Graph>, from: &str, to: &str, vc: VehicleClass, depth: usize) -> FareResult {
     let (result, retryable) = get_fare_checked_attempt(store, graph, from, to, vc, false);
-    let reason = match result {
-        FareResult::Ok(_) => return result,
-        FareResult::Err(reason) => reason,
+    let base = match result {
+        FareResult::Ok(_) => result,
+        FareResult::Err(reason) => {
+            if retryable
+                && store
+                    .meta
+                    .fallback_allow
+                    .contains(&(from.to_string(), to.to_string(), vc.idx() as u8))
+            {
+                get_fare_checked_attempt(store, graph, from, to, vc, true).0
+            } else {
+                FareResult::Err(reason)
+            }
+        }
     };
-    if retryable
-        && store
-            .meta
-            .fallback_allow
-            .contains(&(from.to_string(), to.to_string(), vc.idx() as u8))
-    {
-        return get_fare_checked_attempt(store, graph, from, to, vc, true).0;
+    // C版: 国道7号合成候補（クロード案）。本線プールはBそのまま
+    // （上の base）で、国道7号はグラフ辺にせず「発地→鶴岡IC＋
+    // 国道7号3.9km/0円＋鶴岡西IC→着地」と逆方向の合成候補を
+    // 別プールで作り、価格付け後の最小値を選ぶ。同額は非国道7号
+    // （base）優先。base がある場合は基準スロットが厳密に安く、
+    // 他スロットが上がらず null 化しない場合のみ採用する
+    // （B→Cで値上げ・null化・無回答化を構造的に出さない）。
+    // 合成の前後 leg は depth+1 で計算し、合成の再帰はしない
+    // （国道7号使用は最大1回）。
+    if depth == 0 && from != to && route7_synth_in_scope(store, from, to, &base) {
+        if let Some(synth) = route7_synth_candidate(store, graph, from, to, vc) {
+            let adopt = match &base {
+                FareResult::Ok(b) => synth_strictly_better(&b.fares, &synth.fares),
+                FareResult::Err(_) => {
+                    synth.fares.normal.is_some()
+                        || synth.fares.etc.is_some()
+                        || synth.fares.midnight.is_some()
+                        || synth.fares.holiday.is_some()
+                }
+            };
+            if adopt {
+                return FareResult::Ok(synth);
+            }
+        }
     }
-    FareResult::Err(reason)
+    base
+}
+
+/// 国道7号合成の適用範囲。base 経路が鶴岡回廊（庄内あさひ・鶴岡・
+/// 鶴岡JCT・庄内空港・鶴岡西・三瀬）を通る場合、または base が
+/// 無回答で端点のどちらかが鶴岡から直線500km以内の場合のみ合成を
+/// 計算する。遠方ODの迂回合成で値下げ・新規回答を量産しないための
+/// 範囲限定で、範囲外は base のまま（B→Cの単調性は保たれる）。
+fn route7_synth_in_scope(store: &Store, from: &str, to: &str, base: &FareResult) -> bool {
+    const CORRIDOR: [&str; 6] = [
+        "YAMAGATA-11",
+        "YAMAGATA-12",
+        "NITTOKU-01",
+        "NITTOKU-02",
+        "SUPP-FREE19-057",
+        "SUPP-FREE19-056",
+    ];
+    match base {
+        FareResult::Ok(b) => b
+            .passed
+            .iter()
+            .any(|(id, _)| CORRIDOR.contains(&id.as_str())),
+        FareResult::Err(_) => {
+            // est_dist_km は直線×1.3。500km直線 ≒ 650km換算。
+            est_dist_km(store, from, "YAMAGATA-12") <= 650.0
+                || est_dist_km(store, to, "YAMAGATA-12") <= 650.0
+        }
+    }
+}
+
+/// 合成候補が base より採用に値するか: base の基準スロット
+/// （normal→etc→midnight→holiday の最初の非null）が厳密に安く、
+/// base にある全スロットが合成にもあり値上がりしないこと。
+fn synth_strictly_better(base: &FareSet, synth: &FareSet) -> bool {
+    let b = [base.normal, base.etc, base.midnight, base.holiday];
+    let s = [synth.normal, synth.etc, synth.midnight, synth.holiday];
+    let basis = match b.iter().position(|v| v.is_some()) {
+        Some(i) => i,
+        None => return false,
+    };
+    match s[basis] {
+        Some(sv) if sv < b[basis].unwrap() => {}
+        _ => return false,
+    }
+    for i in 0..4 {
+        if let Some(bv) = b[i] {
+            match s[i] {
+                Some(sv) if sv <= bv => {}
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
+/// 合成 leg（depth+1 の get_fare_checked）。起点・終点が鶴岡IC/
+/// 鶴岡西ICに固定されるため、スレッドローカルにキャッシュする
+/// （事前計算では dest 側 leg が origin 間で再利用される）。
+fn route7_synth_leg(
+    store: &Store,
+    graph: Option<&Graph>,
+    a: &str,
+    b: &str,
+    vc: VehicleClass,
+) -> Option<FareBody> {
+    if a == b {
+        return Some(FareBody {
+            source: "computed",
+            distance_km: Some(0.0),
+            fares: FareSet {
+                normal: Some(0.0),
+                etc: Some(0.0),
+                midnight: Some(0.0),
+                holiday: Some(0.0),
+            },
+            breakdown: Vec::new(),
+            passed: vec![(a.to_string(), node_name(store, graph, a))],
+        });
+    }
+    use std::cell::RefCell;
+    thread_local! {
+        static SYNTH_LEG_CACHE: RefCell<HashMap<(String, String, String, u8), Option<FareBody>, crate::types::FxBuildHasher>> =
+            RefCell::new(HashMap::default());
+    }
+    let key = (
+        store.meta.data_version.clone(),
+        a.to_string(),
+        b.to_string(),
+        vc as u8,
+    );
+    if let Some(hit) = SYNTH_LEG_CACHE.with(|c| c.borrow().get(&key).cloned()) {
+        return hit;
+    }
+    let result = match get_fare_checked(store, graph, a, b, vc, 1) {
+        FareResult::Ok(body) => Some(body),
+        FareResult::Err(_) => None,
+    };
+    SYNTH_LEG_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        if cache.len() >= 100_000 {
+            cache.clear();
+        }
+        cache.insert(key, result.clone());
+    });
+    result
+}
+
+/// 国道7号合成候補を両方向作り、安い方を返す（同額は
+/// 鶴岡IC→鶴岡西IC方向を優先）。前後 leg の通過ノードが重なる
+/// 合成（同じ区間の再走行）は棄却する。外側 OD の端点方向判定と
+/// ETC 専用端点の通常料金抑制は get_fare_checked_attempt と
+/// 同じ規則を合成経路へ適用する。
+fn route7_synth_candidate(
+    store: &Store,
+    graph: Option<&Graph>,
+    from: &str,
+    to: &str,
+    vc: VehicleClass,
+) -> Option<FareBody> {
+    let (x, y) = ROUTE7_SPLIT_NODES;
+    let mut best: Option<FareBody> = None;
+    for (entry, exit) in [(x, y), (y, x)] {
+        let leg1 = match route7_synth_leg(store, graph, from, entry, vc) {
+            Some(l) => l,
+            None => continue,
+        };
+        let leg2 = match route7_synth_leg(store, graph, exit, to, vc) {
+            Some(l) => l,
+            None => continue,
+        };
+        let ids1: HashSet<&str> = leg1.passed.iter().map(|(id, _)| id.as_str()).collect();
+        if leg2.passed.iter().any(|(id, _)| ids1.contains(id.as_str())) {
+            continue;
+        }
+        let fares = sum_split_fare_sets(&[leg1.fares, leg2.fares], vc);
+        let dist = leg1.distance_km.unwrap_or_else(|| est_dist_km(store, from, entry))
+            + 3.9
+            + leg2.distance_km.unwrap_or_else(|| est_dist_km(store, exit, to));
+        let mut breakdown = leg1.breakdown.clone();
+        breakdown.push(breakdown_row(store, "ROUTE7", 3.9, 0.0, Some(entry)));
+        breakdown.extend(leg2.breakdown.iter().cloned());
+        let mut passed = leg1.passed.clone();
+        passed.extend(leg2.passed.iter().cloned());
+        let body = FareBody {
+            source: "computed",
+            distance_km: Some(js_round(dist * 10.0) / 10.0),
+            fares,
+            breakdown,
+            passed,
+        };
+        let body = match route7_synth_endpoint_check(store, from, to, body) {
+            Some(b) => b,
+            None => continue,
+        };
+        let key = |f: &FareSet| f.normal.or(f.etc).or(f.midnight).or(f.holiday);
+        let better = match (&best, key(&body.fares)) {
+            (None, Some(_)) => true,
+            (Some(b), Some(k)) => key(&b.fares).map(|bk| k < bk).unwrap_or(false),
+            _ => false,
+        };
+        if better {
+            best = Some(body);
+        }
+    }
+    best
+}
+
+/// 合成経路への外側 OD 端点方向判定＋ETC 専用端点抑制
+/// （get_fare_checked_attempt の事後判定と同一規則）。
+fn route7_synth_endpoint_check(
+    store: &Store,
+    from: &str,
+    to: &str,
+    mut body: FareBody,
+) -> Option<FareBody> {
+    let meta_of = |id: &str| {
+        store
+            .meta
+            .node_by_id
+            .get(id)
+            .map(|&i| &store.meta.nodes[i])
+    };
+    let from_meta = meta_of(from);
+    let to_meta = meta_of(to);
+    fn ord_sign(a: Option<&NodeMeta>, b: Option<&NodeMeta>) -> Option<i64> {
+        let (a, b) = (a?, b?);
+        if a.route.is_empty()
+            || a.route != b.route
+            || a.ord_group.as_deref().unwrap_or("") != b.ord_group.as_deref().unwrap_or("")
+        {
+            return None;
+        }
+        let d = b.ord? - a.ord?;
+        Some(if d > 0.0 {
+            1
+        } else if d < 0.0 {
+            -1
+        } else {
+            0
+        })
+    }
+    let peer_sign = ord_sign(from_meta, to_meta);
+    let mut entry_sign = peer_sign;
+    let mut exit_sign = peer_sign;
+    if entry_sign.is_none() || exit_sign.is_none() {
+        let passed: Vec<Option<&NodeMeta>> =
+            body.passed.iter().map(|(id, _)| meta_of(id)).collect();
+        if entry_sign.is_none() {
+            for n in passed.iter().skip(1) {
+                if let Some(sign) = ord_sign(from_meta, *n) {
+                    if sign != 0 {
+                        entry_sign = Some(sign);
+                        break;
+                    }
+                }
+            }
+        }
+        if exit_sign.is_none() {
+            let upto = passed.len().saturating_sub(1);
+            for n in passed[..upto].iter().rev() {
+                if let Some(sign) = ord_sign(*n, to_meta) {
+                    if sign != 0 {
+                        exit_sign = Some(sign);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if let (Some(dir), Some(sign)) = (from_meta.and_then(|m| m.entry_dir), entry_sign) {
+        if sign != 0 && sign as f64 != dir {
+            return None;
+        }
+    }
+    if let (Some(dir), Some(sign)) = (to_meta.and_then(|m| m.exit_dir), exit_sign) {
+        if sign != 0 && sign as f64 != dir {
+            return None;
+        }
+    }
+    let mut etc_restricted = from_meta.map(|m| m.entry.as_deref()) == Some(Some("etc"))
+        || to_meta.map(|m| m.exit.as_deref()) == Some(Some("etc"));
+    if !etc_restricted {
+        if let Some(dir) = from_meta.and_then(|m| m.entry_etc_dir) {
+            etc_restricted = entry_sign.is_none() || entry_sign.unwrap() as f64 == dir;
+        }
+    }
+    if !etc_restricted {
+        if let Some(dir) = to_meta.and_then(|m| m.exit_etc_dir) {
+            etc_restricted = exit_sign.is_none() || exit_sign.unwrap() as f64 == dir;
+        }
+    }
+    if etc_restricted {
+        body.fares.normal = None;
+        if body.fares.etc.is_none()
+            && body.fares.midnight.is_none()
+            && body.fares.holiday.is_none()
+        {
+            return None;
+        }
+        let basis = body.fares.etc.or(body.fares.midnight).or(body.fares.holiday);
+        body.breakdown = reconcile_breakdown(std::mem::take(&mut body.breakdown), basis);
+    }
+    Some(body)
 }
 
 /// get_fare_checked の1試行。(結果, FIX70 再試行可否) を返す。
