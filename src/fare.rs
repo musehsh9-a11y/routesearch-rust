@@ -1093,6 +1093,33 @@ fn endpoint_dir_ok(store: &Store, from_id: &str, to_id: &str, path: &[String]) -
         && exit_dir_ok(store, to_id, path, Some(from_id))
 }
 
+/// 物理検査: 組み立て経路が再訪・即時Uターン・ns区間を含まないか。
+/// 全段の候補にかけ、違反候補は採用しない（2026-12-27 方針。
+/// 72e で banned 再試行候補が物理違反3,169件を量産した是正）。
+/// graph が無い場合は ns 判定ができないため再訪/Uターンのみ見る。
+fn physical_ok(graph: Option<&Graph>, path: &[String]) -> bool {
+    match graph {
+        Some(g) => g.physical_violation(path).is_none(),
+        None => {
+            let mut seen: HashSet<&str> = HashSet::new();
+            for (i, n) in path.iter().enumerate() {
+                if i >= 2 && path[i] == path[i - 2] {
+                    return false;
+                }
+                if !seen.insert(n.as_str()) {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+}
+
+fn body_physical_ok(graph: Option<&Graph>, body: &FareBody) -> bool {
+    let ids: Vec<String> = body.passed.iter().map(|(id, _)| id.clone()).collect();
+    physical_ok(graph, &ids)
+}
+
 /// leg の端点方向判定指定。entry_peer が Some(peer) のとき leg
 /// 始点 a は旅程の出発端点で、peer は本来の OD 相手（ultimate
 /// destination）。exit_peer が Some(peer) のとき leg 終点 b は
@@ -1413,7 +1440,8 @@ fn leg_fare_uncached(
             }
             // FIX69: 公表ペアでも端点方向に反する接近しか示せない
             // 場合は返さず、グラフ候補の代替経路を試す。
-            if dir_ok_path(&path) {
+            // 物理検査: 表示経路が ns 区間等を通る場合は採用しない。
+            if dir_ok_path(&path) && physical_ok(graph, &path) {
                 return Some(LegResult {
                     fares: FareSet {
                         normal: pair.n,
@@ -1442,7 +1470,9 @@ fn leg_fare_uncached(
     if dist_cands.is_empty() {
         if compliant_fallback {
             if let Some(fb) = compliant_shortest_leg(store, graph, a, b, vc, fallback, endpoint_dir) {
-                return Some(fb);
+                if physical_ok(Some(graph), &fb.path) {
+                    return Some(fb);
+                }
             }
         }
         return None;
@@ -1581,6 +1611,10 @@ fn leg_fare_uncached(
                                 best: &mut Option<(FareSet, CandidatePath)>,
                                 saw_dir_invalid: &mut bool| {
         for cand in cands {
+            // 物理検査: 再訪・即時Uターン・ns区間を含む候補は除外する。
+            if !physical_ok(Some(graph), &cand.1) {
+                continue;
+            }
             // FIX69: 端点方向に反する候補は除外し、次の候補を試す。
             if !dir_ok_path(&cand.1) {
                 *saw_dir_invalid = true;
@@ -1773,7 +1807,9 @@ fn leg_fare_uncached(
         None => {
             if compliant_fallback {
                 if let Some(fb) = compliant_shortest_leg(store, graph, a, b, vc, fallback, endpoint_dir) {
-                    return Some(fb);
+                    if physical_ok(Some(graph), &fb.path) {
+                        return Some(fb);
+                    }
                 }
             }
             return None;
@@ -1977,6 +2013,9 @@ fn compose_across_regions(
                 fallback,
             );
         }
+        // 物理検査: 違反候補は採用せず、もう一方/後段に回す。
+        let light = light.filter(|c| physical_ok(graph, &c.path));
+        let heavy = heavy.filter(|c| physical_ok(graph, &c.path));
         let result = match (light, heavy) {
             (None, h) => h,
             (l, None) => l,
@@ -2003,7 +2042,8 @@ fn compose_across_regions(
             max_pops: 128,
         };
         let multi =
-            compose_run(store, graph, from, to, vc, mode, true, &mut multi_budget, true, fallback);
+            compose_run(store, graph, from, to, vc, mode, true, &mut multi_budget, true, fallback)
+                .filter(|c| physical_ok(graph, &c.path));
         if multi.is_some() {
             return multi;
         }
@@ -2030,7 +2070,8 @@ fn compose_across_regions(
                 },
                 true,
                 fallback,
-            );
+            )
+            .filter(|c| physical_ok(graph, &c.path));
         }
         None
     };
@@ -2876,6 +2917,9 @@ fn compose_kv_chain(
     to: &str,
     vc: VehicleClass,
     fallback: bool,
+    // banned 再試行を許すか。最終段（全段無回答時の救済）でのみ
+    // true。通常段では初回チェーンのみで、既存回答を置き換えない。
+    allow_retry: bool,
 ) -> Option<CompResult> {
     let fixed = store.meta.fixed.as_ref();
     if graph.is_none() && fixed.is_none() {
@@ -2980,6 +3024,7 @@ fn compose_kv_chain(
                 mode,
                 b_prime_aware,
                 fallback,
+                allow_retry,
                 region_of,
                 portal_adj,
                 flat_members,
@@ -3003,6 +3048,7 @@ fn kv_chain_run(
     mode: ComposeMode,
     b_prime_aware: bool,
     fallback: bool,
+    allow_retry: bool,
     region_of: &IndexMap<String, String>,
     portal_adj: &IndexMap<String, Vec<String>>,
     flat_members: &IndexMap<String, Vec<String>>,
@@ -3036,14 +3082,19 @@ fn kv_chain_run(
     if result.is_some() {
         return result;
     }
-    // banned 再試行: 圧縮段ガードで落ちたチェーンの次善探索。
-    // fallback=false でも行う（ガード制約の反復であり方向フォール
-    // バックではない。初回成功ペアには影響しない）。
-    // FIX69: 圧縮段（ガードB'・leg 価格付け・端点方向）で落ちた
-    // 場合は、落ちた辺を禁止して次善経路で再試行する（最大6回。
-    // TS composeKvChain と同一）。再試行の探索は宛先依存（出口方向
-    // フィルタ）のためキャッシュ木を使わず都度探索する。第1試行が
-    // 成功するペアには一切影響しない。
+    // banned 再試行は最終段のみ（2026-12-27 方針）。通常段で
+    // 再試行候補が後段 composition(true) の既存回答を比較なしに
+    // 押しのけ、値上げ2,860件・null化10,272件・物理違反3,169件を
+    // 生んだ（72e 全OD実測）ため、全段で無回答だった場合の救済
+    // としてだけ使う。部分区間（合成 leg 等）では使わない。
+    if !allow_retry {
+        return None;
+    }
+    // FIX69: 圧縮段（ガードB'・leg 価格付け・端点方向・物理検査）で
+    // 落ちた場合は、落ちた遷移を禁止して次善経路で再試行する
+    // （最大6回）。再試行の探索は宛先依存（出口方向フィルタ）の
+    // ためキャッシュ木を使わず都度探索する。6回使い切ったら
+    // 救済なしとして無回答に倒す（違反経路では答えない）。
     let mut banned: HashSet<String> = HashSet::new();
     for _ in 0..6 {
         let edge = match ban_edge {
@@ -3550,6 +3601,8 @@ fn kv_price_path(
 
     // leg 列への圧縮と価格付け
     let mut legs: Vec<CompLeg> = Vec::new();
+    // 各 leg の開始チェーン index（物理違反時の遷移 ban 用）
+    let mut leg_starts: Vec<usize> = Vec::new();
     let mut i = 0usize;
     while i < kinds.len() {
         let a = nodes_path[i].clone();
@@ -3613,6 +3666,7 @@ fn kv_price_path(
                 } else if leg.fares.normal.is_none() {
                     return (None, Some(format!("graph:{}>{}", a, nodes_path[i + 1])));
                 }
+                leg_starts.push(i);
                 if !push_leg_kv_chain(store, vc, region_of, &mut legs, CompLeg::new(leg, &a, &b)) {
                     return (None, None);
                 }
@@ -3663,6 +3717,7 @@ fn kv_price_path(
                     }
                     _ => format!("kv:{a}>{b}"),
                 };
+                leg_starts.push(i);
                 if !push_leg_kv_chain(store, vc, region_of, &mut legs, leg) {
                     return (None, Some(ban_edge));
                 }
@@ -3670,6 +3725,7 @@ fn kv_price_path(
             }
             ChainKind::Portal => {
                 let b = nodes_path[i + 1].clone();
+                leg_starts.push(i);
                 legs.push(CompLeg {
                     leg: LegResult {
                         fares: FareSet {
@@ -3725,6 +3781,7 @@ fn kv_price_path(
                     pair_net: None,
                     portal: false,
                 };
+                leg_starts.push(i);
                 if !push_leg_kv_chain(store, vc, region_of, &mut legs, leg) {
                     return (None, None);
                 }
@@ -3741,7 +3798,9 @@ fn kv_price_path(
     let mut holiday = Some(0.0);
     let mut dist_sum = 0.0;
     let mut path: Vec<String> = vec![from.to_string()];
-    for leg in &legs {
+    // path 各位置が属する leg index（物理違反の遷移 ban 用）
+    let mut path_leg: Vec<usize> = vec![0];
+    for (leg_idx, leg) in legs.iter().enumerate() {
         normal = sum_nullable(normal, leg.leg.fares.normal);
         etc = sum_nullable(etc, leg.leg.fares.etc);
         midnight = sum_nullable(midnight, leg.leg.fares.midnight);
@@ -3753,6 +3812,32 @@ fn kv_price_path(
             &leg.leg.path
         };
         path.extend_from_slice(tail);
+        path_leg.extend(std::iter::repeat(leg_idx).take(tail.len()));
+    }
+    // 物理検査（区間連結後の経路で判定）。違反候補は採用せず、
+    // 違反遷移が属する leg の開始遷移を ban して再試行に回す。
+    // ban 単位は辺そのものではなく進入遷移（leg 開始の
+    // kind:u>v）で、正しい経路まで消さないため。救済候補も
+    // この検査を通らなければ採用しない。
+    if let Some(g) = graph {
+        if let Some((pos, _kind)) = g.physical_violation(&path) {
+            let leg_idx = path_leg.get(pos).copied().unwrap_or(0);
+            let start = leg_starts.get(leg_idx).copied().unwrap_or(0);
+            if start + 1 < nodes_path.len() {
+                return (
+                    None,
+                    Some(format!(
+                        "{}:{}>{}",
+                        kinds[start].name(),
+                        nodes_path[start],
+                        nodes_path[start + 1]
+                    )),
+                );
+            }
+            return (None, None);
+        }
+    } else if !physical_ok(None, &path) {
+        return (None, None);
     }
     // FIX69: 端点方向の最終確認。反する場合は最初/最後の一歩を
     // 禁止して再試行する。peer は本来の OD 相手（入口側 to、
@@ -4027,6 +4112,9 @@ fn get_fare_inner(
     fallback: bool,
     // ETC16: 直接 leg の辺禁止生成の発動条件（TS 同一）。
     etc_only: bool,
+    // 最終段救済のみ: 全段無回答だったトップレベル OD に対して
+    // banned 再試行付き kv_chain だけを試す（部分区間では使わない）。
+    rescue_only: bool,
 ) -> FareResult {
     let known_from = store.meta.node_by_id.contains_key(from)
         || graph.map(|g| g.node_meta.contains_key(from)).unwrap_or(false);
@@ -4055,6 +4143,19 @@ fn get_fare_inner(
             breakdown: Vec::new(),
             passed: vec![(from.to_string(), node_name(store, graph, from))],
         });
+    }
+
+    if rescue_only {
+        let comp = compose_kv_chain(store, graph, from, to, vc, fallback, true);
+        if let Some(comp) = comp {
+            if comp.fares.normal.is_some() || comp.fares.etc.is_some() {
+                let body = comp_to_body(store, graph, comp, vc);
+                if body_physical_ok(graph, &body) {
+                    return FareResult::Ok(body);
+                }
+            }
+        }
+        return FareResult::Err("no_route_in_graph".to_string());
     }
 
     // 1. KV ペア表引き（FIX79 ミラー含む直接引き）
@@ -4099,7 +4200,9 @@ fn get_fare_inner(
             // 代替経路を試す。FIX70: fallback=false では落とさない
             // (.68 挙動。事後判定で無回答化し得る)。
             let passed_ids: Vec<String> = passed.iter().map(|(id, _)| id.clone()).collect();
-            if !fallback || endpoint_dir_ok(store, from, to, &passed_ids) {
+            if (!fallback || endpoint_dir_ok(store, from, to, &passed_ids))
+                && physical_ok(graph, &passed_ids)
+            {
                 return FareResult::Ok(FareBody {
                 source: "published",
                 distance_km: Some(published_dist),
@@ -4196,7 +4299,9 @@ fn get_fare_inner(
                         // FIX70: fallback=false では落とさない。
                         let passed_ids: Vec<String> =
                             passed.iter().map(|(id, _)| id.clone()).collect();
-                        if !fallback || endpoint_dir_ok(store, from, to, &passed_ids) {
+                        if (!fallback || endpoint_dir_ok(store, from, to, &passed_ids))
+                            && physical_ok(graph, &passed_ids)
+                        {
                             return FareResult::Ok(FareBody {
                             source: "flat",
                             distance_km: Some(distance),
@@ -4308,6 +4413,15 @@ fn get_fare_inner(
                                     continue;
                                 }
                             }
+                            // 物理検査: leg 経路自体の違反は除外する
+                            // （連結後の再訪は返却前にも検査する）。
+                            if !physical_ok(graph, &leg.path) {
+                                continue;
+                            }
+                            // 物理検査: leg 経路自体の違反は除外する。
+                            if !physical_ok(graph, &leg.path) {
+                                continue;
+                            }
                             let leg_normal = match leg.fares.normal {
                                 Some(n) => n,
                                 None => continue,
@@ -4406,6 +4520,10 @@ fn get_fare_inner(
                         if passed_ids.last().map(|s| s.as_str()) != Some(to) {
                             passed_ids.push(to.to_string());
                         }
+                        if !physical_ok(graph, &passed_ids) {
+                            // 連結で再訪等が生じた組み合わせは採用せず
+                            // 後段に回す（best_combo の次善は試さない）。
+                        } else {
                         return FareResult::Ok(FareBody {
                             source: "computed",
                             distance_km: Some(
@@ -4419,6 +4537,7 @@ fn get_fare_inner(
                                 .map(|id| (id.clone(), node_name(store, graph, id)))
                                 .collect(),
                         });
+                        }
                     }
                 }
             }
@@ -4430,7 +4549,9 @@ fn get_fare_inner(
         let comp = compose_across_regions(store, graph, from, to, vc, allow_multi, fallback);
         stats::add(if allow_multi { 3 } else { 1 }, _t.elapsed().as_nanos());
         let comp = comp?;
-        if comp.fares.normal.is_some() || comp.fares.etc.is_some() {
+        if (comp.fares.normal.is_some() || comp.fares.etc.is_some())
+            && physical_ok(graph, &comp.path)
+        {
             Some(comp_to_body(store, graph, comp, vc))
         } else {
             None
@@ -4438,10 +4559,13 @@ fn get_fare_inner(
     };
     let try_kv_chain = || -> Option<FareBody> {
         let _t = std::time::Instant::now();
-        let comp = compose_kv_chain(store, graph, from, to, vc, fallback);
+        // 通常段では banned 再試行しない（最終段救済のみ）。
+        let comp = compose_kv_chain(store, graph, from, to, vc, fallback, false);
         stats::add(2, _t.elapsed().as_nanos());
         let comp = comp?;
-        if comp.fares.normal.is_some() || comp.fares.etc.is_some() {
+        if (comp.fares.normal.is_some() || comp.fares.etc.is_some())
+            && physical_ok(graph, &comp.path)
+        {
             Some(comp_to_body(store, graph, comp, vc))
         } else {
             None
@@ -4468,7 +4592,7 @@ fn get_fare_inner(
         );
         stats::add(0, _t.elapsed().as_nanos());
         if let Some(leg) = leg {
-            if let Some(normal) = leg.fares.normal {
+            if let Some(normal) = leg.fares.normal.filter(|_| physical_ok(graph, &leg.path)) {
                 return FareResult::Ok(FareBody {
                     source: "computed",
                     distance_km: Some(leg.dist),
@@ -4570,22 +4694,47 @@ fn get_fare_wrapper(store: &Store, graph: Option<&Graph>, from: &str, to: &str, 
 /// で再試行し、その結果を返す。allowlist に無いペアは方向制限で
 /// 無回答のまま（315,029件の迂回回答化をしない）。
 fn get_fare_checked(store: &Store, graph: Option<&Graph>, from: &str, to: &str, vc: VehicleClass, depth: usize) -> FareResult {
-    let (result, retryable) = get_fare_checked_attempt(store, graph, from, to, vc, false);
-    let base = match result {
-        FareResult::Ok(_) => result,
+    let allowlisted = store
+        .meta
+        .fallback_allow
+        .contains(&(from.to_string(), to.to_string(), vc.idx() as u8));
+    let (result, retryable) = get_fare_checked_attempt(store, graph, from, to, vc, false, false);
+    let (mut base, mut base_retryable) = match result {
+        FareResult::Ok(_) => (result, false),
         FareResult::Err(reason) => {
-            if retryable
-                && store
-                    .meta
-                    .fallback_allow
-                    .contains(&(from.to_string(), to.to_string(), vc.idx() as u8))
-            {
-                get_fare_checked_attempt(store, graph, from, to, vc, true).0
+            if retryable && allowlisted {
+                get_fare_checked_attempt(store, graph, from, to, vc, true, false)
             } else {
-                FareResult::Err(reason)
+                (FareResult::Err(reason), retryable)
             }
         }
     };
+    // 最終段救済（2026-12-27 方針）: banned 再試行は全段で
+    // 無回答だったトップレベル OD だけに使う。既存回答（通常段・
+    // fallback 段のいずれか）を置き換えることは構造上ない。
+    // 部分区間（depth>0 の合成 leg 等）では使わない。
+    if depth == 0 && base_retryable {
+        if let FareResult::Err(_) = base {
+            let (rescue, _) =
+                get_fare_checked_attempt(store, graph, from, to, vc, false, true);
+            match rescue {
+                FareResult::Ok(_) => {
+                    base = rescue;
+                    base_retryable = false;
+                }
+                FareResult::Err(_) if allowlisted => {
+                    let (rescue2, _) =
+                        get_fare_checked_attempt(store, graph, from, to, vc, true, true);
+                    if let FareResult::Ok(_) = rescue2 {
+                        base = rescue2;
+                        base_retryable = false;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let _ = base_retryable;
     // C版: 国道7号合成候補（クロード案）。本線プールはBそのまま
     // （上の base）で、国道7号はグラフ辺にせず「発地→鶴岡IC＋
     // 国道7号3.9km/0円＋鶴岡西IC→着地」と逆方向の合成候補を
@@ -4932,6 +5081,13 @@ fn route7_synth_candidate(
         let mut seen: HashSet<&str> = HashSet::new();
         if combined.iter().any(|id| !seen.insert(id))
             || combined.windows(3).any(|w| w[0] == w[2])
+            || graph
+                .map(|g| {
+                    combined
+                        .windows(2)
+                        .any(|w| g.is_ns_edge(w[0], w[1]))
+                })
+                .unwrap_or(false)
         {
             continue;
         }
@@ -5083,9 +5239,13 @@ fn get_fare_checked_attempt(
     to: &str,
     vc: VehicleClass,
     fallback: bool,
+    rescue_only: bool,
 ) -> (FareResult, bool) {
     if from == to {
-        return (get_fare_inner(store, graph, from, to, vc, fallback, false), false);
+        return (
+            get_fare_inner(store, graph, from, to, vc, fallback, false, false),
+            false,
+        );
     }
     let meta_of = |id: &str| {
         store
@@ -5176,7 +5336,16 @@ fn get_fare_checked_attempt(
             (to_meta.and_then(|m| m.exit_etc_dir), peer_sign),
             (Some(dir), Some(sign)) if sign as f64 == dir
         );
-    let result = get_fare_inner(store, graph, from, to, vc, fallback, etc_only_hint);
+    let result = get_fare_inner(
+        store,
+        graph,
+        from,
+        to,
+        vc,
+        fallback,
+        etc_only_hint,
+        rescue_only,
+    );
     let mut body = match result {
         FareResult::Ok(b) => b,
         FareResult::Err(reason) => {
@@ -5268,8 +5437,9 @@ mod tests {
     use super::*;
 
     // TS/Rust食い違い97件仕分け（2026-12-26）でRust誤りとされた
-    // base候補欠落の代表3組。base（国道7号合成なし、depth=1）で
-    // 回答できることを固定する。実データが要るため
+    // base候補欠落の代表3組。トップレベル（depth=0）で回答できる
+    // ことを固定する。AKITA-01>STN-033 は最終段救済で回答する
+    // （部分区間 depth=1 では救済を使わない）。実データが要るため
     // RSFARE_TEST_DATA_DIR 未設定時はスキップする。
     #[test]
     fn base_answers_for_rust_mismatch_representatives() {
@@ -5285,16 +5455,17 @@ mod tests {
             ("YAMAGATA-12", "STN-033", VehicleClass::Medium),
             ("AKITA-01", "STN-033", VehicleClass::Ordinary),
         ] {
-            match get_fare_checked(&store, graph, from, to, vc, 1) {
+            match get_fare_checked(&store, graph, from, to, vc, 0) {
                 FareResult::Ok(body) => {
-                    assert!(body.distance_km.is_some(), "{from}->{to} base distance");
+                    assert!(body.distance_km.is_some(), "{from}->{to} distance");
+                    assert!(body_physical_ok(graph, &body), "{from}->{to} physical");
                     assert!(
                         body.fares.normal.is_some() || body.fares.etc.is_some(),
                         "{from}->{to} base fare"
                     );
                 }
                 FareResult::Err(reason) => {
-                    panic!("{from}->{to} base must answer, got {reason}")
+                    panic!("{from}->{to} must answer, got {reason}")
                 }
             }
         }

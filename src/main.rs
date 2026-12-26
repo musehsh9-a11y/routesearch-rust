@@ -27,7 +27,7 @@ use types::VEHICLE_CLASSES;
 
 // エンジン版。計算結果に影響し得る変更を入れたら必ず上げること。
 // manifest に記録され、再開判定で照合される（旧版の結果を再利用しない）。
-const ENGINE_VERSION: &str = "rsfare-14"; // rsfare-13 + 国道7号合成legへの岩国上限（岩国辺を除いた変種グラフでleg再計算しスロットごとに上限）
+const ENGINE_VERSION: &str = "rsfare-15"; // rsfare-14 + banned再試行を全段無回答時の最終段救済に限定＋全段物理検査（再訪/Uターン/ns）
 
 fn parse_args(args: &[String]) -> (Vec<String>, HashMap<String, String>, HashSet<String>) {
     let mut positional = Vec::new();

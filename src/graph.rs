@@ -32,6 +32,11 @@ pub type CandidatePath = (f64, Vec<String>, bool);
 pub struct Graph {
     pub adj: IndexMap<String, Vec<AdjEntry>>,
     pub node_meta: IndexMap<String, GraphNodeMeta>,
+    /// ns 辺（有向、データ記載方向のまま）。adj には入れないが、
+    /// 組み立て経路が ns 区間を通っていないかの物理検査に使う。
+    /// ns 辺は生成側（KV 連鎖の leg 再探索・区間連結）から経路に
+    /// 入り得るため、検査用に集合として保持する。
+    ns_edges: HashSet<String>,
     restricted_edges: IndexSet<String>,
     restricted_pairs: Vec<(String, String)>,
     transitions_allow: HashMap<String, HashSet<String>>,
@@ -86,8 +91,10 @@ impl Graph {
         let push = |adj: &mut IndexMap<String, Vec<AdjEntry>>, from: &str, e: AdjEntry| {
             adj.entry(from.to_string()).or_default().push(e);
         };
+        let mut ns_edges: HashSet<String> = HashSet::new();
         for e in &data.edges {
             if e.ns.map(|v| v != 0.0).unwrap_or(false) {
+                ns_edges.insert(format!("{}\0{}", e.a, e.b));
                 continue;
             }
             push(
@@ -274,6 +281,7 @@ impl Graph {
         Graph {
             adj,
             node_meta: data.nodes.clone(),
+            ns_edges,
             restricted_edges,
             restricted_pairs,
             transitions_allow,
@@ -306,6 +314,36 @@ impl Graph {
     /// 料金キャッシュを混ぜないためのキーに使う。
     pub fn graph_id(&self) -> u64 {
         self.graph_id
+    }
+
+    pub fn is_ns_edge(&self, u: &str, v: &str) -> bool {
+        self.ns_edges.contains(&format!("{u}\0{v}"))
+    }
+
+    /// 組み立て経路の物理検査（チェッカー physical_violations と
+    /// 同一定義のうち経路自体で決まる3種）。違反があれば
+    /// (違反が現れる位置, 種別) を返す。位置は経路 index で、
+    /// 遷移 path[pos-1] -> path[pos] が違反箇所。
+    /// - ns_edge: ns 区間を通る
+    /// - immediate_uturn: A > B > A
+    /// - repeated_node: ノード再訪（区間連結後の経路で判定）
+    pub fn physical_violation(&self, path: &[String]) -> Option<(usize, &'static str)> {
+        let mut seen: HashSet<&str> = HashSet::new();
+        if let Some(first) = path.first() {
+            seen.insert(first.as_str());
+        }
+        for i in 1..path.len() {
+            if self.is_ns_edge(&path[i - 1], &path[i]) {
+                return Some((i, "ns_edge"));
+            }
+            if i >= 2 && path[i] == path[i - 2] {
+                return Some((i, "immediate_uturn"));
+            }
+            if !seen.insert(path[i].as_str()) {
+                return Some((i, "repeated_node"));
+            }
+        }
+        None
     }
 
     /// 双子ノードを代表元に潰した候補署名（端点 a/b 自身は潰さない）
