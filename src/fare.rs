@@ -4537,12 +4537,28 @@ fn get_fare_checked(store: &Store, graph: Option<&Graph>, from: &str, to: &str, 
     if depth == 0 && from != to && route7_synth_in_scope(store, from, to, &base) {
         if let Some(synth) = route7_synth_candidate(store, graph, from, to, vc) {
             let adopt = match &base {
-                FareResult::Ok(b) => synth_strictly_better(&b.fares, &synth.fares),
+                // 範囲是正（2026-12-26 全OD実測）: 合成距離が base
+                // より長い「迂回して安くする」採用はしない（76,820件）。
+                // 生存する値下げ56,350件はほぼ B 迂回の是正。
+                FareResult::Ok(b) => {
+                    synth_strictly_better(&b.fares, &synth.fares)
+                        && matches!(
+                            (b.distance_km, synth.distance_km),
+                            (Some(bd), Some(sd)) if sd <= bd
+                        )
+                }
+                // 新規回答は合成距離が直線距離の1.6倍以内の場合のみ
+                // （est_dist_km は直線×1.3）。遠回り合成で無回答を
+                // 埋めない。
                 FareResult::Err(_) => {
-                    synth.fares.normal.is_some()
+                    (synth.fares.normal.is_some()
                         || synth.fares.etc.is_some()
                         || synth.fares.midnight.is_some()
-                        || synth.fares.holiday.is_some()
+                        || synth.fares.holiday.is_some())
+                        && synth
+                            .distance_km
+                            .map(|sd| sd <= est_dist_km(store, from, to) / 1.3 * 1.6)
+                            .unwrap_or(false)
                 }
             };
             if adopt {
@@ -4554,10 +4570,14 @@ fn get_fare_checked(store: &Store, graph: Option<&Graph>, from: &str, to: &str, 
 }
 
 /// 国道7号合成の適用範囲。base 経路が鶴岡回廊（庄内あさひ・鶴岡・
-/// 鶴岡JCT・庄内空港・鶴岡西・三瀬）を通る場合、または base が
-/// 無回答で端点のどちらかが鶴岡から直線500km以内の場合のみ合成を
-/// 計算する。遠方ODの迂回合成で値下げ・新規回答を量産しないための
-/// 範囲限定で、範囲外は base のまま（B→Cの単調性は保たれる）。
+/// 鶴岡JCT・庄内空港・鶴岡西・三瀬）を通る場合のみ。base が
+/// 無回答の場合は、理由が no_route_in_graph で、かつ端点のどちらか
+/// が鶴岡から直線50km以内の場合のみ合成を計算する。
+/// 範囲是正（2026-12-26 全OD実測）: 当初の「無回答で端点500km以内」
+/// は、方向制限で無回答のODを逆方向入口＋鶴岡経由の大回りで
+/// 答える新規回答401,674件を量産した（方向制限は無回答、という
+/// ユーザー決定に反する）。方向制限理由では合成しない。
+/// 範囲外は base のまま（B→Cの単調性は保たれる）。
 fn route7_synth_in_scope(store: &Store, from: &str, to: &str, base: &FareResult) -> bool {
     const CORRIDOR: [&str; 6] = [
         "YAMAGATA-11",
@@ -4572,10 +4592,11 @@ fn route7_synth_in_scope(store: &Store, from: &str, to: &str, base: &FareResult)
             .passed
             .iter()
             .any(|(id, _)| CORRIDOR.contains(&id.as_str())),
-        FareResult::Err(_) => {
-            // est_dist_km は直線×1.3。500km直線 ≒ 650km換算。
-            est_dist_km(store, from, "YAMAGATA-12") <= 650.0
-                || est_dist_km(store, to, "YAMAGATA-12") <= 650.0
+        FareResult::Err(reason) => {
+            // est_dist_km は直線×1.3。50km直線 ≒ 65km換算。
+            reason == "no_route_in_graph"
+                && (est_dist_km(store, from, "YAMAGATA-12") <= 65.0
+                    || est_dist_km(store, to, "YAMAGATA-12") <= 65.0)
         }
     }
 }
@@ -4682,6 +4703,20 @@ fn route7_synth_candidate(
         };
         let ids1: HashSet<&str> = leg1.passed.iter().map(|(id, _)| id.as_str()).collect();
         if leg2.passed.iter().any(|(id, _)| ids1.contains(id.as_str())) {
+            continue;
+        }
+        // leg 内部の重複ノード・即時Uターンを合成へ持ち込まない
+        // （2026-12-26 全OD実測で新規物理違反674件の原因）。
+        let combined: Vec<&str> = leg1
+            .passed
+            .iter()
+            .chain(leg2.passed.iter())
+            .map(|(id, _)| id.as_str())
+            .collect();
+        let mut seen: HashSet<&str> = HashSet::new();
+        if combined.iter().any(|id| !seen.insert(id))
+            || combined.windows(3).any(|w| w[0] == w[2])
+        {
             continue;
         }
         let fares = sum_split_fare_sets(&[leg1.fares, leg2.fares], vc);

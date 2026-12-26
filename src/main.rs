@@ -27,7 +27,7 @@ use types::VEHICLE_CLASSES;
 
 // エンジン版。計算結果に影響し得る変更を入れたら必ず上げること。
 // manifest に記録され、再開判定で照合される（旧版の結果を再利用しない）。
-const ENGINE_VERSION: &str = "rsfare-11"; // rsfare-10 + 国道7号合成候補生成器（C版、グラフ辺にしない）
+const ENGINE_VERSION: &str = "rsfare-12"; // rsfare-11 + 国道7号合成の適用範囲是正（2026-12-26全OD実測）
 
 fn parse_args(args: &[String]) -> (Vec<String>, HashMap<String, String>, HashSet<String>) {
     let mut positional = Vec::new();
