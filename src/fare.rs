@@ -2986,10 +2986,9 @@ fn kv_chain_run(
     if result.is_some() {
         return result;
     }
-    // FIX70: banned 再試行は fallback=true のみ (.68 は再試行なし)。
-    if !fallback {
-        return None;
-    }
+    // banned 再試行: 圧縮段ガードで落ちたチェーンの次善探索。
+    // fallback=false でも行う（ガード制約の反復であり方向フォール
+    // バックではない。初回成功ペアには影響しない）。
     // FIX69: 圧縮段（ガードB'・leg 価格付け・端点方向）で落ちた
     // 場合は、落ちた辺を禁止して次善経路で再試行する（最大6回。
     // TS composeKvChain と同一）。再試行の探索は宛先依存（出口方向
@@ -3262,6 +3261,11 @@ fn kv_explore(
         // TS は u==to で break してから pops を数える。宛先がこの pop なら成功、
         // そうでなければ pops>MAX_POPS で中断。first_pop に記録してから判定する。
         first_pop.entry(u.clone()).or_insert_with(|| k.clone());
+        // 宛先指定の再試行探索は宛先の初回popで確定するので打ち切る
+        // （キャッシュ木は trip_to=None で全探索。答え不変）。
+        if trip_to == Some(u.as_str()) {
+            break;
+        }
         pops += 1;
         if pops > MAX_POPS {
             break;
@@ -3288,10 +3292,7 @@ fn kv_explore(
                 }
             }
             // FIX69: 圧縮段で落ちた辺は再試行では使わない。
-            // FIX70: banned は fallback=true の再試行でのみ渡るが、
-            // 念のため fallback で明示的にゲートする。
-            if fallback
-                && !banned.is_empty()
+            if !banned.is_empty()
                 && (banned.contains(&format!("{}:{}>{}", kind.name(), u, v))
                     || (kind == ChainKind::Kv && banned.contains(&format!("kv:*>{}", v))))
             {
@@ -3702,16 +3703,24 @@ fn kv_price_path(
         path.extend_from_slice(tail);
     }
     // FIX69: 端点方向の最終確認。反する場合は最初/最後の一歩を
-    // 禁止して再試行する。FIX70: fallback=false では判定しない。
-    // peer は本来の OD 相手（入口側 to、出口側 from）で、peer
-    // 符号が確定すれば経路符号より優先する。
-    if fallback && !entry_dir_ok(store, from, &path, Some(to)) {
+    // 禁止して再試行する。peer は本来の OD 相手（入口側 to、
+    // 出口側 from）で、peer 符号が確定すれば経路符号より優先する。
+    // fallback=false でも、経路符号で決まる場合（peer 判定が
+    // 未確定）に限り判定する: 方向違反チェーンを成功として返すと
+    // 事後判定で無回答化し、国道7号合成の救済も塞ぐため。
+    // peer 符号で違反が確定する方向制限ODは従来どおり事後判定で
+    // 無回答にする（合成で埋めない）。
+    if (fallback || entry_peer_decision(store, from, Some(to)).is_none())
+        && !entry_dir_ok(store, from, &path, Some(to))
+    {
         return (
             None,
             Some(format!("{}:{}>{}", kinds[0].name(), nodes_path[0], nodes_path[1])),
         );
     }
-    if fallback && !exit_dir_ok(store, to, &path, Some(from)) {
+    if (fallback || exit_peer_decision(store, to, Some(from)).is_none())
+        && !exit_dir_ok(store, to, &path, Some(from))
+    {
         let last = kinds.len() - 1;
         return (
             None,
@@ -5042,3 +5051,41 @@ pub fn to_class_result(result: FareResult) -> crate::shard::ClassResult {
 // Arc は将来の共有用（現状未使用警告回避）
 #[allow(dead_code)]
 fn _arc_marker(_: Arc<str>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // TS/Rust食い違い97件仕分け（2026-12-26）でRust誤りとされた
+    // base候補欠落の代表3組。base（国道7号合成なし、depth=1）で
+    // 回答できることを固定する。実データが要るため
+    // RSFARE_TEST_DATA_DIR 未設定時はスキップする。
+    #[test]
+    fn base_answers_for_rust_mismatch_representatives() {
+        let Ok(data_dir) = std::env::var("RSFARE_TEST_DATA_DIR") else {
+            return;
+        };
+        let mut store = crate::data::load_store(std::path::Path::new(&data_dir))
+            .expect("load test data");
+        store.build_proxy_weights();
+        let graph = store.graph.as_ref();
+        for (from, to, vc) in [
+            ("YAMAGATA-10", "STN-150", VehicleClass::Medium),
+            ("YAMAGATA-12", "STN-033", VehicleClass::Medium),
+            ("AKITA-01", "STN-033", VehicleClass::Ordinary),
+        ] {
+            match get_fare_checked(&store, graph, from, to, vc, 1) {
+                FareResult::Ok(body) => {
+                    assert!(body.distance_km.is_some(), "{from}->{to} base distance");
+                    assert!(
+                        body.fares.normal.is_some() || body.fares.etc.is_some(),
+                        "{from}->{to} base fare"
+                    );
+                }
+                FareResult::Err(reason) => {
+                    panic!("{from}->{to} base must answer, got {reason}")
+                }
+            }
+        }
+    }
+}
