@@ -302,6 +302,12 @@ impl Graph {
         self.restricted_pairs.len()
     }
 
+    /// グラフ実体の識別子。岩国辺を除いた変種グラフと通常グラフで
+    /// 料金キャッシュを混ぜないためのキーに使う。
+    pub fn graph_id(&self) -> u64 {
+        self.graph_id
+    }
+
     /// 双子ノードを代表元に潰した候補署名（端点 a/b 自身は潰さない）
     pub fn twin_signature(&self, path: &[String], a: &str, b: &str) -> String {
         path.iter()
@@ -1392,6 +1398,17 @@ impl Graph {
         }
         *self.iwakuni_banned.lock().unwrap() = Some(banned.clone());
         banned
+    }
+
+    /// 経路の隣接ホップに岩国辺が含まれるか（集合をクローンしない）。
+    pub fn path_uses_iwakuni_banned_edge(&self, path: &[String]) -> bool {
+        if self.iwakuni_banned.lock().unwrap().is_none() {
+            let _ = self.iwakuni_banned_edges();
+        }
+        let banned = self.iwakuni_banned.lock().unwrap();
+        let banned = banned.as_ref().unwrap();
+        path.windows(2)
+            .any(|w| banned.contains(&format!("{}\0{}", w[0], w[1])))
     }
 
     fn dijkstra_path_restricted(&self, a: &str, b: &str) -> Option<(f64, Vec<String>)> {

@@ -1185,6 +1185,32 @@ pub fn proxy_edge_weight(e: &AdjEntry, vc: VehicleClass) -> f64 {
     }
 }
 
+// 変種グラフ（岩国辺を除いたグラフ）用の代理コスト重み。
+// store.proxy_weights は通常グラフの辺順に紐付くため、変種グラフ
+// では辺順がずれて使えない。graph_id ごとに登録して引く。
+thread_local! {
+    static PROXY_WEIGHTS_BY_GRAPH: std::cell::RefCell<HashMap<u64, std::rc::Rc<[Vec<f64>; 5]>>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+fn register_proxy_weights(graph: &Graph) {
+    PROXY_WEIGHTS_BY_GRAPH.with(|c| {
+        let mut cache = c.borrow_mut();
+        if cache.contains_key(&graph.graph_id()) {
+            return;
+        }
+        let mut all: [Vec<f64>; 5] = Default::default();
+        for vc in VEHICLE_CLASSES {
+            all[vc.idx()] = graph.weights_for(|e| proxy_edge_weight(e, vc));
+        }
+        cache.insert(graph.graph_id(), std::rc::Rc::new(all));
+    });
+}
+
+fn registered_proxy_weights(graph: &Graph) -> Option<std::rc::Rc<[Vec<f64>; 5]>> {
+    PROXY_WEIGHTS_BY_GRAPH.with(|c| c.borrow().get(&graph.graph_id()).cloned())
+}
+
 /// leg_fare は (a,b,vc,flags) の決定的関数。TS はキャッシュしないが、
 /// 結果は同一なのでスレッドローカルにキャッシュする（答え不変の高速化）。
 fn leg_fare(
@@ -1204,11 +1230,13 @@ fn leg_fare(
     thread_local! {
         // FIX70: キャッシュキーに fallback と peer を含める。
         // 鶴岡国道7号方向ゲートは fallback=false でも peer に依存する
-        // ため、peer は常にキーに入れる。
-        static LEG_CACHE: RefCell<HashMap<(String, String, u8, bool, bool, bool, Option<String>, Option<String>, bool), Option<LegResult>, crate::types::FxBuildHasher>> =
+        // ため、peer は常にキーに入れる。graph_id は岩国辺を除いた
+        // 変種グラフ（合成候補の岩国上限）との混線防止。
+        static LEG_CACHE: RefCell<HashMap<(Option<u64>, String, String, u8, bool, bool, bool, Option<String>, Option<String>, bool), Option<LegResult>, crate::types::FxBuildHasher>> =
             RefCell::new(HashMap::default());
     }
     let key = (
+        graph.map(|g| g.graph_id()),
         a.to_string(),
         b.to_string(),
         vc as u8,
@@ -1421,10 +1449,20 @@ fn leg_fare_uncached(
     }
     let mut candidates = dist_cands.clone();
     if fare_candidates {
-        let weights = store
-            .proxy_weights
-            .as_ref()
-            .map(|w| &w[vc.idx()]);
+        // 変種グラフ（岩国上限）では登録済みの辺順対応重みを使う。
+        let registered_weights =
+            if store.graph.as_ref().map(|g| g.graph_id()) == Some(graph.graph_id()) {
+                None
+            } else {
+                registered_proxy_weights(graph)
+            };
+        let weights: Option<&[f64]> = match &registered_weights {
+            Some(w) => Some(&w[vc.idx()]),
+            None => store
+                .proxy_weights
+                .as_ref()
+                .map(|w| w[vc.idx()].as_slice()),
+        };
         let weight_key = format!("proxy:{}", vc.name());
         let mut by_path: HashMap<String, usize> = candidates
             .iter()
@@ -1436,10 +1474,10 @@ fn leg_fare_uncached(
             graph,
             a,
             b,
-            graph.candidate_paths(a, b, 10, 1.5, weights.map(|w| w.as_slice()), Some(&weight_key)),
+            graph.candidate_paths(a, b, 10, 1.5, weights, Some(&weight_key)),
             10,
             |kk| {
-                graph.candidate_paths(a, b, kk, 1.5, weights.map(|w| w.as_slice()), Some(&weight_key))
+                graph.candidate_paths(a, b, kk, 1.5, weights, Some(&weight_key))
             },
         );
         stats::add(6, _t.elapsed().as_nanos());
@@ -1665,7 +1703,19 @@ fn leg_fare_uncached(
                 }
             }
             banned.push("TWN-YAMAGUCHI-09\0TWN-YAMAGUCHI-19".to_string());
-            let weights = store.proxy_weights.as_ref().map(|w| &w[vc.idx()]);
+            let registered_weights =
+            if store.graph.as_ref().map(|g| g.graph_id()) == Some(graph.graph_id()) {
+                None
+            } else {
+                registered_proxy_weights(graph)
+            };
+            let weights: Option<&[f64]> = match &registered_weights {
+                Some(w) => Some(&w[vc.idx()]),
+                None => store
+                    .proxy_weights
+                    .as_ref()
+                    .map(|w| w[vc.idx()].as_slice()),
+            };
             let weight_key = format!("proxy:{}", vc.name());
             let banned_dist = dedup_expand(
                 graph,
@@ -1684,7 +1734,7 @@ fn leg_fare_uncached(
                     b,
                     10,
                     1.5,
-                    weights.map(|w| w.as_slice()),
+                    weights,
                     Some(&weight_key),
                     &banned,
                 ),
@@ -1695,7 +1745,7 @@ fn leg_fare_uncached(
                         b,
                         kk,
                         1.5,
-                        weights.map(|w| w.as_slice()),
+                        weights,
                         Some(&weight_key),
                         &banned,
                     )
@@ -3064,7 +3114,8 @@ fn kv_tree_cached(
         // 未確定で経路符号判定」の3区分で完全に決まるため、
         // peer そのものではなく区分をキーに入れる（宛先間で木を
         // 共有できる）。fallback=false では区分は常に 0。
-        static KV_CACHE: RefCell<HashMap<(String, u8, u8, bool, bool, u8, String), std::rc::Rc<KvTree>, FxBuildHasher>> =
+        // graph_id は岩国辺を除いた変種グラフとの混線防止。
+        static KV_CACHE: RefCell<HashMap<(Option<u64>, String, u8, u8, bool, bool, u8, String), std::rc::Rc<KvTree>, FxBuildHasher>> =
             RefCell::new(HashMap::default());
     }
     let peer_class: u8 = if !fallback {
@@ -3077,6 +3128,7 @@ fn kv_tree_cached(
         }
     };
     let key = (
+        graph.map(|g| g.graph_id()),
         from.to_string(),
         vc as u8,
         mode as u8,
@@ -4661,10 +4713,12 @@ fn route7_synth_leg(
     }
     use std::cell::RefCell;
     thread_local! {
-        static SYNTH_LEG_CACHE: RefCell<HashMap<(String, String, String, u8), Option<FareBody>, crate::types::FxBuildHasher>> =
+        // graph_id は岩国辺を除いた変種グラフとの混線防止。
+        static SYNTH_LEG_CACHE: RefCell<HashMap<(Option<u64>, String, String, String, u8), Option<FareBody>, crate::types::FxBuildHasher>> =
             RefCell::new(HashMap::default());
     }
     let key = (
+        graph.map(|g| g.graph_id()),
         store.meta.data_version.clone(),
         a.to_string(),
         b.to_string(),
@@ -4687,6 +4741,159 @@ fn route7_synth_leg(
     result
 }
 
+/// 岩国辺を除いた変種グラフ（スレッドローカルに1つ保持）。
+/// 合成 leg の岩国上限で代替 leg を再計算するために使う。
+/// 代理コスト重みは辺順が変わるため変種グラフ用に登録し直す。
+/// statics（gateway/portal 等）は通常グラフ由来のまま使う。
+fn iwakuni_banned_graph(store: &Store, graph: &Graph) -> Option<std::rc::Rc<Graph>> {
+    use std::cell::RefCell;
+    thread_local! {
+        static IWAKUNI_BANNED_GRAPH: RefCell<Option<(String, u64, std::rc::Rc<Graph>)>> =
+            const { RefCell::new(None) };
+    }
+    IWAKUNI_BANNED_GRAPH.with(|c| {
+        if let Some((version, gid, hit)) = c.borrow().as_ref() {
+            if *version == store.meta.data_version && *gid == graph.graph_id() {
+                return Some(hit.clone());
+            }
+        }
+        let data = store.meta.graph_data.as_ref()?;
+        let banned = graph.iwakuni_banned_edges();
+        let mut filtered = data.clone();
+        filtered.edges.retain(|e| {
+            !banned.contains(&format!("{}\0{}", e.a, e.b))
+                && !banned.contains(&format!("{}\0{}", e.b, e.a))
+        });
+        let variant = std::rc::Rc::new(Graph::new(&filtered));
+        register_proxy_weights(&variant);
+        *c.borrow_mut() = Some((
+            store.meta.data_version.clone(),
+            graph.graph_id(),
+            variant.clone(),
+        ));
+        Some(variant)
+    })
+}
+
+/// 国道7号合成 leg への岩国上限。
+///
+/// 公式の複数経路特例（leg_fare_uncached の岩国上限）は直接 OD leg
+/// にしか掛からず、合成候補は前後 leg の合算で価格付けされるため
+/// 上限が漏れる。実際 C版範囲是正72d の岩国ban判定では新規超過
+/// 82件が全件 route7_synth だった（2026-12-26）。
+///
+/// 代替価格の付け方: 当初案の「岩国辺禁止の制限準拠最短路を
+/// composed_route_fare で価格付け」は82件に効かなかった。端点が
+/// グラフ外ノード（JOBAN-22、DEJIMA-01 等、50/82件）では最短路が
+/// 引けず、両端グラフ内でも composed 価格は公表ペア/KV連鎖で
+/// 価格付けされた leg 料金より高く上限にならないためである。
+/// そこで leg 自体を岩国辺を除いた変種グラフで再計算し（公表
+/// ペアは禁止しない。ban判定と同一条件）、スロットごとに安い方
+/// で上限する。表示経路・距離は合成 leg のまま。代替 leg が
+/// 無回答なら上限しない。
+///
+/// 重なり判定は passed の隣接ホップが岩国辺そのものを使う場合と、
+/// steps の overlaps_iwakuni の和集合。国道7号ホップは leg 内に
+/// 無く、leg 内部の非隣接ホップ（KV連鎖の跳躍等）は path_steps が
+/// 飛ばすが、岩国区間を跨ぐ跳躍は隣接ホップとして岩国辺
+/// （五日市―岩国等の弦辺）で現れるため捕捉できる。
+/// breakdown の fare_share は get_fare_wrapper の reconcile が
+/// 上限適用後の基準料金へ比例再配分するため、ここでは触らない。
+fn apply_iwakuni_cap_synth_leg(
+    store: &Store,
+    graph: Option<&Graph>,
+    a: &str,
+    b: &str,
+    vc: VehicleClass,
+    leg: &mut FareBody,
+) {
+    let graph = match graph {
+        Some(g) => g,
+        None => return,
+    };
+    // 変種グラフ上での再計算から再帰しない（通常グラフのときだけ）。
+    if store.graph.as_ref().map(|g| g.graph_id()) != Some(graph.graph_id()) {
+        return;
+    }
+    if a == b {
+        return;
+    }
+    // 岩国区間の施設名が passed に無い leg は重なり得ない（早期終了。
+    // 合成候補のたびに steps を作らないため）。
+    const IWAKUNI_FACILITIES: [&str; 8] = [
+        "五日市",
+        "宮島スマート",
+        "廿日市",
+        "廿日市JCT",
+        "大野",
+        "大竹",
+        "大竹JCT",
+        "岩国",
+    ];
+    if !leg
+        .passed
+        .iter()
+        .any(|(_, name)| IWAKUNI_FACILITIES.contains(&name.as_str()))
+    {
+        return;
+    }
+    let ids: Vec<String> = leg.passed.iter().map(|(id, _)| id.clone()).collect();
+    if !graph.path_uses_iwakuni_banned_edge(&ids)
+        && !overlaps_iwakuni(&graph.path_steps(&ids))
+    {
+        return;
+    }
+    // 代替 leg 料金は (data_version, a, b, vc) の決定的関数。
+    // leg 端点の一方は鶴岡IC/鶴岡西ICに固定されるため、事前計算
+    // では origin/dest 間で再利用される。
+    use std::cell::RefCell;
+    thread_local! {
+        static IWAKUNI_CAP_LEG_CACHE: RefCell<HashMap<(String, String, String, u8), Option<FareSet>, crate::types::FxBuildHasher>> =
+            RefCell::new(HashMap::default());
+    }
+    let key = (
+        store.meta.data_version.clone(),
+        a.to_string(),
+        b.to_string(),
+        vc as u8,
+    );
+    let cap = match IWAKUNI_CAP_LEG_CACHE.with(|c| c.borrow().get(&key).cloned()) {
+        Some(hit) => hit,
+        None => {
+            let cap = iwakuni_banned_graph(store, graph).and_then(|variant| {
+                match get_fare_checked(store, Some(&variant), a, b, vc, 1) {
+                    FareResult::Ok(body) => Some(body.fares),
+                    FareResult::Err(_) => None,
+                }
+            });
+            IWAKUNI_CAP_LEG_CACHE.with(|c| {
+                let mut cache = c.borrow_mut();
+                if cache.len() >= 100_000 {
+                    cache.clear();
+                }
+                cache.insert(key, cap);
+            });
+            cap
+        }
+    };
+    let cap = match cap {
+        Some(c) => c,
+        None => return,
+    };
+    for (cur, cap_v) in [
+        (&mut leg.fares.normal, cap.normal),
+        (&mut leg.fares.etc, cap.etc),
+        (&mut leg.fares.midnight, cap.midnight),
+        (&mut leg.fares.holiday, cap.holiday),
+    ] {
+        if let (Some(c), Some(cap_v)) = (*cur, cap_v) {
+            if cap_v < c {
+                *cur = Some(cap_v);
+            }
+        }
+    }
+}
+
 /// 国道7号合成候補を両方向作り、安い方を返す（同額は
 /// 鶴岡IC→鶴岡西IC方向を優先）。前後 leg の通過ノードが重なる
 /// 合成（同じ区間の再走行）は棄却する。外側 OD の端点方向判定と
@@ -4702,11 +4909,11 @@ fn route7_synth_candidate(
     let (x, y) = ROUTE7_SPLIT_NODES;
     let mut best: Option<FareBody> = None;
     for (entry, exit) in [(x, y), (y, x)] {
-        let leg1 = match route7_synth_leg(store, graph, from, entry, vc) {
+        let mut leg1 = match route7_synth_leg(store, graph, from, entry, vc) {
             Some(l) => l,
             None => continue,
         };
-        let leg2 = match route7_synth_leg(store, graph, exit, to, vc) {
+        let mut leg2 = match route7_synth_leg(store, graph, exit, to, vc) {
             Some(l) => l,
             None => continue,
         };
@@ -4728,6 +4935,10 @@ fn route7_synth_candidate(
         {
             continue;
         }
+        // 岩国上限は合算・採用判定・方向選択の前に leg 単位で適用し、
+        // 価格付け後の最小値選択に上限後の料金を使う。
+        apply_iwakuni_cap_synth_leg(store, graph, from, entry, vc, &mut leg1);
+        apply_iwakuni_cap_synth_leg(store, graph, exit, to, vc, &mut leg2);
         let fares = sum_split_fare_sets(&[leg1.fares, leg2.fares], vc);
         let dist = leg1.distance_km.unwrap_or_else(|| est_dist_km(store, from, entry))
             + 3.9
@@ -5087,5 +5298,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    // 国道7号合成 leg への岩国上限（2026-12-26）。C版範囲是正72d
+    // の岩国ban判定で新規超過82件が全件 route7_synth だった代表組:
+    // 亘理（JOBAN-22）→出島（DEJIMA-01）特大は合成 leg が岩国区間
+    // を通り通常88,300円だったが、岩国辺を除いた leg 再計算で
+    // 上限され ban 料金86,580円になる。距離・表示経路は合成のまま、
+    // breakdown 合計は上限後の通常料金に一致する。
+    #[test]
+    fn iwakuni_cap_on_route7_synth_leg() {
+        let Ok(data_dir) = std::env::var("RSFARE_TEST_DATA_DIR") else {
+            return;
+        };
+        let mut store = crate::data::load_store(std::path::Path::new(&data_dir))
+            .expect("load test data");
+        store.build_proxy_weights();
+        let graph = store.graph.as_ref();
+        let body = match get_fare(&store, graph, "JOBAN-22", "DEJIMA-01", VehicleClass::ExtraLarge)
+        {
+            FareResult::Ok(body) => body,
+            FareResult::Err(reason) => panic!("JOBAN-22->DEJIMA-01 must answer, got {reason}"),
+        };
+        assert_eq!(body.distance_km, Some(1636.3));
+        assert_eq!(body.fares.normal, Some(86580.0));
+        assert_eq!(body.fares.etc, Some(86180.0));
+        assert_eq!(body.fares.midnight, Some(82530.0));
+        assert_eq!(body.fares.holiday, None);
+        let ids: Vec<&str> = body.passed.iter().map(|(id, _)| id.as_str()).collect();
+        assert!(
+            ids.windows(2).any(|w| is_route7_hop(w[0], w[1])),
+            "synth route must keep route7 hop"
+        );
+        let bsum: f64 = body.breakdown.iter().map(|r| r.fare_share).sum();
+        assert!((bsum - 86580.0).abs() < 0.01, "breakdown sum {bsum}");
     }
 }
