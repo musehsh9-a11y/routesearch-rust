@@ -24,6 +24,25 @@ pub enum FareResult {
     Err(String),
 }
 
+/// 経路選択基準（2026-12-27 ユーザー決定「Etc」）: 候補比較は
+/// ETC料金を第一基準、通常料金を第二基準、距離を第三基準とする
+/// 辞書式キーで行う。null スロットは最悪（INFINITY）として扱う。
+/// 従来は通常料金優先で、中島→黄金のように通常が320円安い代わりに
+/// ETCが240円高く距離も8.6km長い候補が選ばれた。深夜・休日は
+/// ETC割引の派生スロットのため選択基準には入れず、P3採用ゲートと
+/// 国道7号合成採用の「他スロットを悪化させない」条件でのみ守る。
+/// 探索コスト（compose/kv の Dijkstra）は単一スロットのためETC単独で
+/// 最適化し、同額時の通常料金・距離の最適化は最終比較
+/// （light/heavy、kv対composition、leg候補、ゲートウェイ組み合わせ、
+/// 合成方向選択）で効かせる。
+fn fare_key(fares: &FareSet, dist: f64) -> (f64, f64, f64) {
+    (
+        fares.etc.unwrap_or(f64::INFINITY),
+        fares.normal.unwrap_or(f64::INFINITY),
+        dist,
+    )
+}
+
 fn node_ref(store: &Store, graph: Option<&Graph>, id: &str) -> (String, String, String) {
     // (name, route, company)
     if let Some(&i) = store.meta.node_by_id.get(id) {
@@ -2365,17 +2384,21 @@ fn compliant_shortest_leg(
 }
 
 pub fn proxy_edge_weight(e: &AdjEntry, vc: VehicleClass) -> f64 {
+    // 代理コストは選択基準（ETC優先）に合わせETC料金の近似とする
+    // （2026-12-27）。現金単価のままだと特別区間等を含むETC最安
+    // 候補が候補生成・kv探索の順序で後ろに回り、価格付け後の
+    // ETC優先比較に届かない。距離生成の候補枠は不変。
     if e.parts.is_empty() {
         return 0.0;
     }
     let mut v = 0.0;
     for (km, cls, _) in &e.parts {
-        v += km * rate(*cls, vc, false);
+        v += km * rate(*cls, vc, true);
     }
     if v > 0.0 {
         v
     } else {
-        e.km * rate(RateClass::Normal, vc, false)
+        e.km * rate(RateClass::Normal, vc, true)
     }
 }
 
@@ -2709,10 +2732,11 @@ fn leg_fare_uncached(
     }
     // P3採用ゲート（互換ルール負債、TS fare.ts legFare と同一意味論）:
     // P3 和集合で増えた候補（p3_added）は、従来候補の最安を置き換える
-    // 場合に限り、通常料金が厳密に安く、ETC・深夜・休日のどれも
-    // 上がらず null 化せず、端点方向が事後判定と同じ規則で違反で
-    // ないときだけ採用する。従来候補が価格付けできない場合は
-    // 方向適合の追加候補から現行基準で選ぶ。外す条件は TS 参照。
+    // 場合に限り、ETC料金が厳密に安く（選択基準の第一基準。
+    // 2026-12-27 ETC優先決定に合わせ通常→ETCへ入替）、通常・深夜・
+    // 休日のどれも上がらず null 化せず、端点方向が事後判定と同じ
+    // 規則で違反でないときだけ採用する。従来候補が価格付けできない
+    // 場合は方向適合の追加候補から現行基準で選ぶ。外す条件は TS 参照。
     // priced: (fares, cand, gate_dir_ok)
     let mut priced: Vec<(FareSet, CandidatePath, bool)> = Vec::new();
     let mut best: Option<(FareSet, CandidatePath)> = None;
@@ -2735,7 +2759,7 @@ fn leg_fare_uncached(
             }
             let better = match old_best {
                 None => true,
-                Some(ob) => p.0.normal.unwrap() < ob.0.normal.unwrap(),
+                Some(ob) => fare_key(&p.0, p.1.0) < fare_key(&ob.0, ob.1.0),
             };
             if better {
                 old_best = Some(p);
@@ -2752,11 +2776,18 @@ fn leg_fare_uncached(
                 None => return true,
                 Some(ob) => ob,
             };
-            if !(p.0.normal.unwrap() < ob.0.normal.unwrap()) {
+            // 第一基準（ETC）が厳密に安いこと。従来候補のETCが
+            // null で追加候補にETCがある場合も厳密な改善とみなす。
+            let etc_strictly_cheaper = match (ob.0.etc, p.0.etc) {
+                (Some(o), Some(n)) => n < o,
+                (None, Some(_)) => true,
+                _ => false,
+            };
+            if !etc_strictly_cheaper {
                 return false;
             }
             for (ov, nv) in [
-                (ob.0.etc, p.0.etc),
+                (ob.0.normal, p.0.normal),
                 (ob.0.midnight, p.0.midnight),
                 (ob.0.holiday, p.0.holiday),
             ] {
@@ -2777,7 +2808,7 @@ fn leg_fare_uncached(
             }
             let better = match best {
                 None => true,
-                Some(bp) => p.0.normal.unwrap() < bp.0.normal.unwrap(),
+                Some(bp) => fare_key(&p.0, p.1.0) < fare_key(&bp.0, bp.1.0),
             };
             if better {
                 best = Some(p);
@@ -3126,6 +3157,10 @@ fn kv_only_leg(
     Some(leg)
 }
 
+/// 探索コストに使う料金スロット。選択基準はETC優先だが、探索は
+/// 予算・剪定で不完全なため両モードを実行し、結果を選択基準
+/// （ETC→通常→距離）で比較する（compose_across_regions /
+/// compose_kv_chain 共通）。
 #[derive(Clone, Copy, PartialEq)]
 enum ComposeMode {
     Normal,
@@ -3221,9 +3256,10 @@ fn compose_across_regions(
             (None, h) => h,
             (l, None) => l,
             (Some(l), Some(h)) => {
-                let lc = if mode == ComposeMode::Etc { l.fares.etc } else { l.fares.normal };
-                let hc = if mode == ComposeMode::Etc { h.fares.etc } else { h.fares.normal };
-                if hc.is_some() && (lc.is_none() || hc.unwrap() < lc.unwrap()) {
+                // light/heavy の最終比較はモードによらず選択基準
+                // （ETC→通常→距離）で行う。heavy は厳密に良い
+                // 場合のみ採用し、同点は light を残す（従来順序）。
+                if fare_key(&h.fares, h.dist) < fare_key(&l.fares, l.dist) {
                     Some(h)
                 } else {
                     Some(l)
@@ -3276,11 +3312,25 @@ fn compose_across_regions(
         }
         None
     };
+    // ETC優先（2026-12-27 決定）: 両モードで探索し、選択基準
+    // （ETC→通常→距離）で比較して採用する。Etc モード単独では
+    // 探索予算・剪定の都合で従来（Normal モード）が見つけていた
+    // ETC最安候補を取りこぼし、ETC自体が値上がりする例が出た
+    // （旧クリーン27件中5件、2026-12-27 実測）。中島→黄金型
+    // （通常優先だとETC+240円・距離+8.6kmの候補が選ばれた）は
+    // 比較基準の入替で解消する。同点は Etc モード側を残す。
+    let etc = run_mode(ComposeMode::Etc);
     let normal = run_mode(ComposeMode::Normal);
-    if normal.is_some() {
-        return normal;
+    match (etc, normal) {
+        (Some(e), Some(n)) => {
+            if fare_key(&n.fares, n.dist) < fare_key(&e.fares, e.dist) {
+                Some(n)
+            } else {
+                Some(e)
+            }
+        }
+        (e, n) => e.or(n),
     }
-    run_mode(ComposeMode::Etc)
 }
 
 fn sum_nullable(a: Option<f64>, b: Option<f64>) -> Option<f64> {
@@ -4244,8 +4294,15 @@ fn compose_kv_chain(
     };
 
     // runModeImpl はクロージャで書くと借用が複雑なため、内部関数として展開する。
-    // ここでは mode × bPrimeAware の4通りを順に試す。
-    for mode in [ComposeMode::Normal, ComposeMode::Etc] {
+    // ETC優先（2026-12-27 決定）: 両モードで探索し（モード内は
+    // bPrimeAware false→true の従来順で最初の成功をそのモードの
+    // 候補とする）、選択基準（ETC→通常→距離）で比較して採用する。
+    // compose と同じく、単独モードでは探索の都合でETC最安候補を
+    // 取りこぼすため。通常段・banned再試行・最終段救済はいずれも
+    // この関数を通るため、3経路とも同じ基準になる。同点は
+    // Etc モード側を残す。
+    let mut best: Option<CompResult> = None;
+    for mode in [ComposeMode::Etc, ComposeMode::Normal] {
         for b_prime_aware in [false, true] {
             if let Some(result) = kv_chain_run(
                 store,
@@ -4264,11 +4321,18 @@ fn compose_kv_chain(
                 &pair_net_of_kv,
                 &included_nets.join("\u{1}"),
             ) {
-                return Some(result);
+                let better = match &best {
+                    None => true,
+                    Some(b) => fare_key(&result.fares, result.dist) < fare_key(&b.fares, b.dist),
+                };
+                if better {
+                    best = Some(result);
+                }
+                break;
             }
         }
     }
-    None
+    best
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5648,7 +5712,10 @@ fn get_fare_inner(
                     } else {
                         vec![(to.to_string(), to.to_string())]
                     };
-                    let mut best_combo: Option<(LegResult, f64, String, String)> = None;
+                    // 組み合わせ選択は選択基準（ETC→通常→距離）。
+                    // 定額部分は通常・ETC同額のため leg 料金に加算して比較する。
+                    let mut best_combo: Option<(LegResult, f64, (f64, f64, f64), String, String)> =
+                        None;
                     for ga in &from_points {
                         for gb in &to_points {
                             let leg = match leg_fare(
@@ -5695,17 +5762,27 @@ fn get_fare_inner(
                                 None => continue,
                             };
                             let total = flat_from.unwrap_or(0.0) + leg_normal + flat_to.unwrap_or(0.0);
+                            let combo_fares = FareSet {
+                                normal: Some(total),
+                                etc: leg
+                                    .fares
+                                    .etc
+                                    .map(|e| flat_from.unwrap_or(0.0) + e + flat_to.unwrap_or(0.0)),
+                                midnight: None,
+                                holiday: None,
+                            };
+                            let key = fare_key(&combo_fares, leg.dist);
                             if best_combo
                                 .as_ref()
-                                .map(|(_, t, _, _)| total < *t)
+                                .map(|(_, _, k, _, _)| key < *k)
                                 .unwrap_or(true)
                             {
                                 best_combo =
-                                    Some((leg, total, ga.1.clone(), gb.1.clone()));
+                                    Some((leg, total, key, ga.1.clone(), gb.1.clone()));
                             }
                         }
                     }
-                    if let Some((leg, total, flat_from_node, flat_to_node)) = best_combo {
+                    if let Some((leg, total, _key, flat_from_node, flat_to_node)) = best_combo {
                         // FIX68: 定額部分の深夜/休日料金が登録されていれば合成
                         let flat_slot = |midnight: bool| -> Option<f64> {
                             let pick = |net: &Option<String>, present: bool| -> Option<f64> {
@@ -5843,18 +5920,17 @@ fn get_fare_inner(
         }
     };
 
-    // kv 再試行候補と composition(true) の比較。通常料金を第一基準、
-    // ETC を第二基準に安い方を選ぶ（null は最悪）。再試行候補が
+    // kv 再試行候補と composition(true) の比較。選択基準
+    // （ETC→通常→距離、null は最悪）で安い方を選ぶ。再試行候補が
     // 後段の良い候補を比較なしに押しのけた72eの劣化と、再試行停止で
-    // 通常料金が上がった72fの旧クリーン値上げの両方を避ける。
+    // 通常料金が上がった72fの旧クリーン値上げの両方を避けるため
+    // 比較自体は維持し、基準の順序だけETC優先（2026-12-27 決定）に
+    // 入れ替える。同点は kv 側を残す（従来順序）。
     let pick_kv_or_comp = |kv: Option<FareBody>, comp: Option<FareBody>| -> Option<FareBody> {
         match (kv, comp) {
             (Some(k), Some(c)) => {
                 let key = |b: &FareBody| {
-                    (
-                        b.fares.normal.unwrap_or(f64::INFINITY),
-                        b.fares.etc.unwrap_or(f64::INFINITY),
-                    )
+                    fare_key(&b.fares, b.distance_km.unwrap_or(f64::INFINITY))
                 };
                 if key(&k) <= key(&c) { Some(k) } else { Some(c) }
             }
@@ -6126,11 +6202,14 @@ fn route7_synth_in_scope(store: &Store, from: &str, to: &str, base: &FareResult)
 }
 
 /// 合成候補が base より採用に値するか: base の基準スロット
-/// （normal→etc→midnight→holiday の最初の非null）が厳密に安く、
-/// base にある全スロットが合成にもあり値上がりしないこと。
+/// （選択基準の優先順 etc→normal→midnight→holiday の最初の非null）
+/// が厳密に安く、base にある全スロットが合成にもあり値上がり
+/// しないこと。全スロット非悪化の条件は B→C で値上げ・null化を
+/// 構造的に出さないためのもので、ETC優先でも維持する
+/// （ETCが安くても通常が上がる合成は採用しない）。
 fn synth_strictly_better(base: &FareSet, synth: &FareSet) -> bool {
-    let b = [base.normal, base.etc, base.midnight, base.holiday];
-    let s = [synth.normal, synth.etc, synth.midnight, synth.holiday];
+    let b = [base.etc, base.normal, base.midnight, base.holiday];
+    let s = [synth.etc, synth.normal, synth.midnight, synth.holiday];
     let basis = match b.iter().position(|v| v.is_some()) {
         Some(i) => i,
         None => return false,
@@ -6429,12 +6508,18 @@ fn route7_synth_candidate(
             Some(b) => b,
             None => continue,
         };
-        let key = |f: &FareSet| f.normal.or(f.etc).or(f.midnight).or(f.holiday);
-        let better = match (&best, key(&body.fares)) {
-            (None, Some(_)) => true,
-            (Some(b), Some(k)) => key(&b.fares).map(|bk| k < bk).unwrap_or(false),
-            _ => false,
-        };
+        // 方向選択（鶴岡→鶴岡西 / 逆）は選択基準（ETC→通常→距離）。
+        // 全スロット null の候補は採用対象にしない。
+        let has_fare = body.fares.etc.is_some()
+            || body.fares.normal.is_some()
+            || body.fares.midnight.is_some()
+            || body.fares.holiday.is_some();
+        let key = fare_key(&body.fares, body.distance_km.unwrap_or(f64::INFINITY));
+        let better = has_fare
+            && match &best {
+                None => true,
+                Some(b) => key < fare_key(&b.fares, b.distance_km.unwrap_or(f64::INFINITY)),
+            };
         if better {
             best = Some(body);
         }
