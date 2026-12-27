@@ -321,12 +321,14 @@ impl Graph {
     }
 
     /// 組み立て経路の物理検査（チェッカー physical_violations と
-    /// 同一定義のうち経路自体で決まる3種）。違反があれば
+    /// 同一定義のうち経路自体で決まる4種）。違反があれば
     /// (違反が現れる位置, 種別) を返す。位置は経路 index で、
     /// 遷移 path[pos-1] -> path[pos] が違反箇所。
     /// - ns_edge: ns 区間を通る
     /// - immediate_uturn: A > B > A
     /// - repeated_node: ノード再訪（区間連結後の経路で判定）
+    /// - restricted_pair: 通行不可の接続ペア（鶴岡JCT等）を両方使う
+    ///   （2026-12-27追加。72fで新側物理違反138件が全件これだった）
     pub fn physical_violation(&self, path: &[String]) -> Option<(usize, &'static str)> {
         let mut seen: HashSet<&str> = HashSet::new();
         if let Some(first) = path.first() {
@@ -342,6 +344,24 @@ impl Graph {
             if !seen.insert(path[i].as_str()) {
                 return Some((i, "repeated_node"));
             }
+        }
+        if self.path_uses_restricted_pair(path) {
+            // 違反位置は制限ペアの2本目が現れる遷移の終点 index。
+            let mut used: HashSet<String> = HashSet::new();
+            for i in 1..path.len() {
+                let k = edge_key(&path[i - 1], &path[i]);
+                if self.restricted_edges.contains(&k) {
+                    used.insert(k);
+                    if self
+                        .restricted_pairs
+                        .iter()
+                        .any(|(k1, k2)| used.contains(k1) && used.contains(k2))
+                    {
+                        return Some((i, "restricted_pair"));
+                    }
+                }
+            }
+            return Some((path.len() - 1, "restricted_pair"));
         }
         None
     }

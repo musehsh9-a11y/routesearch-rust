@@ -4103,6 +4103,16 @@ pub mod stats {
     }
 }
 
+/// 端点に方向制限があり、peer 符号で許可方向と確定しない OD か。
+/// 救済・再試行候補が許可方向から大回りで接近するのを防ぐゲート。
+fn endpoint_direction_restricted(store: &Store, from: &str, to: &str) -> bool {
+    let entry_restricted = node_meta(store, from).and_then(|m| m.entry_dir).is_some()
+        && entry_peer_decision(store, from, Some(to)) != Some(true);
+    let exit_restricted = node_meta(store, to).and_then(|m| m.exit_dir).is_some()
+        && exit_peer_decision(store, to, Some(from)) != Some(true);
+    entry_restricted || exit_restricted
+}
+
 fn get_fare_inner(
     store: &Store,
     graph: Option<&Graph>,
@@ -4559,8 +4569,11 @@ fn get_fare_inner(
     };
     let try_kv_chain = || -> Option<FareBody> {
         let _t = std::time::Instant::now();
-        // 通常段では banned 再試行しない（最終段救済のみ）。
-        let comp = compose_kv_chain(store, graph, from, to, vc, fallback, false);
+        // banned 再試行候補は暫定とし、後段 composition(true) と
+        // 比較してから採用する（下記 pick_kv_or_comp）。
+        // 再試行を止めると通常料金が上がる旧クリーン値上げ25件・
+        // null化2件が出た（72f全OD、ablationで再試行停止が原因と確定）。
+        let comp = compose_kv_chain(store, graph, from, to, vc, fallback, true);
         stats::add(2, _t.elapsed().as_nanos());
         let comp = comp?;
         if (comp.fares.normal.is_some() || comp.fares.etc.is_some())
@@ -4569,6 +4582,25 @@ fn get_fare_inner(
             Some(comp_to_body(store, graph, comp, vc))
         } else {
             None
+        }
+    };
+
+    // kv 再試行候補と composition(true) の比較。通常料金を第一基準、
+    // ETC を第二基準に安い方を選ぶ（null は最悪）。再試行候補が
+    // 後段の良い候補を比較なしに押しのけた72eの劣化と、再試行停止で
+    // 通常料金が上がった72fの旧クリーン値上げの両方を避ける。
+    let pick_kv_or_comp = |kv: Option<FareBody>, comp: Option<FareBody>| -> Option<FareBody> {
+        match (kv, comp) {
+            (Some(k), Some(c)) => {
+                let key = |b: &FareBody| {
+                    (
+                        b.fares.normal.unwrap_or(f64::INFINITY),
+                        b.fares.etc.unwrap_or(f64::INFINITY),
+                    )
+                };
+                if key(&k) <= key(&c) { Some(k) } else { Some(c) }
+            }
+            (k, c) => k.or(c),
         }
     };
 
@@ -4618,10 +4650,7 @@ fn get_fare_inner(
         if let Some(body) = try_composition(false) {
             return FareResult::Ok(body);
         }
-        if let Some(body) = try_kv_chain() {
-            return FareResult::Ok(body);
-        }
-        if let Some(body) = try_composition(true) {
+        if let Some(body) = pick_kv_or_comp(try_kv_chain(), try_composition(true)) {
             return FareResult::Ok(body);
         }
         return FareResult::Err("no_route_in_graph".to_string());
@@ -4629,10 +4658,7 @@ fn get_fare_inner(
     if let Some(body) = try_composition(false) {
         return FareResult::Ok(body);
     }
-    if let Some(body) = try_kv_chain() {
-        return FareResult::Ok(body);
-    }
-    if let Some(body) = try_composition(true) {
+    if let Some(body) = pick_kv_or_comp(try_kv_chain(), try_composition(true)) {
         return FareResult::Ok(body);
     }
     FareResult::Err("no_data".to_string())
@@ -4713,7 +4739,26 @@ fn get_fare_checked(store: &Store, graph: Option<&Graph>, from: &str, to: &str, 
     // 無回答だったトップレベル OD だけに使う。既存回答（通常段・
     // fallback 段のいずれか）を置き換えることは構造上ない。
     // 部分区間（depth>0 の合成 leg 等）では使わない。
-    if depth == 0 && base_retryable {
+    // 範囲是正（2026-12-27 72f全OD不合格を受けて）: 救済で緩めるのは
+    // 探索の打ち切り・枝刈りだけで、通行の制約は緩めない。失敗理由が
+    // 方向制限（entry/exit_direction_not_allowed）の OD は救済しない
+    // （72fでは方向理由941,344件を大回りで答えてしまった）。
+    // 救済対象は経路系の失敗（no_route_in_graph / no_data）のみ。
+    // さらに、端点に方向制限（entry_dir/exit_dir）がある OD は、
+    // 理由が no_route でも救済しない。物理検査で方向違反候補が
+    // 先に落ちると理由が no_route に化け、救済が許可方向から
+    // 大回りで接近して答えてしまうため（代表・held-out サンプルで
+    // 方向理由の新規回答70件がこの形で残った。2026-12-27 実測）。
+    // 例外は peer 符号で許可方向と確定する同一路線 OD のみ。
+    // 代償として、端点が半ICで候補枯渇した正当な救済
+    // （例 AKITA-01→STN-033）も無回答に戻る。
+    let direction_blocked = endpoint_direction_restricted(store, from, to);
+    let rescue_in_scope = !direction_blocked
+        && matches!(
+            &base,
+            FareResult::Err(reason) if reason == "no_route_in_graph" || reason == "no_data"
+        );
+    if depth == 0 && base_retryable && rescue_in_scope {
         if let FareResult::Err(_) = base {
             let (rescue, _) =
                 get_fare_checked_attempt(store, graph, from, to, vc, false, true);
