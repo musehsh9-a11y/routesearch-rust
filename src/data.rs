@@ -28,6 +28,13 @@ pub struct Meta {
     /// 判定には使わず、データ検証・報告用に保持する。
     #[allow(dead_code)]
     pub fallback_allow_base: Option<String>,
+    /// FIX80: ノード×路線位置表 (M:route_positions)。
+    /// (node, route, ord_group) -> 位置。生成側が決定的に導出した
+    /// 強い証拠（primary/portal/same_facility/same_coord）のみを
+    /// 入れる。edge_bracket（補間推定）は入れない。
+    /// キーが無い旧データでは空（従来の射影補完に落ちる）。
+    pub route_positions_exact:
+        HashMap<(String, String, String), f64, FxBuildHasher>,
 }
 
 /// ペア表: from -> [(to, 車種別エントリ)]（記載順保持）+ 高速引き用索引
@@ -453,6 +460,52 @@ fn parse_fallback_allow(
     Ok((out, base))
 }
 
+/// FIX80: M:route_positions = {"version":..., "positions":
+/// {node: [{"route","group","pos","source"},...]}} を読む。
+/// 強い証拠の source のみ採用する。形式が壊れていればエラー。
+fn parse_route_positions(
+    v: Option<&Value>,
+) -> Result<HashMap<(String, String, String), f64, FxBuildHasher>, String> {
+    let mut out: HashMap<(String, String, String), f64, FxBuildHasher> =
+        HashMap::default();
+    let v = match v {
+        Some(v) => v,
+        None => return Ok(out),
+    };
+    let positions = v
+        .get("positions")
+        .and_then(|x| x.as_object())
+        .ok_or_else(|| "M:route_positions: positions がオブジェクトでない".to_string())?;
+    for (node, list) in positions {
+        let list = list
+            .as_array()
+            .ok_or_else(|| format!("M:route_positions: {node} が配列でない"))?;
+        for item in list {
+            let source = item.get("source").and_then(|x| x.as_str()).unwrap_or("");
+            if !matches!(
+                source,
+                "primary" | "portal" | "same_facility" | "same_coord"
+            ) {
+                continue;
+            }
+            let route = item
+                .get("route")
+                .and_then(|x| x.as_str())
+                .ok_or_else(|| format!("M:route_positions: {node} route が無い"))?;
+            let group = item.get("group").and_then(|x| x.as_str()).unwrap_or("");
+            let pos = item
+                .get("pos")
+                .and_then(|x| x.as_f64())
+                .ok_or_else(|| format!("M:route_positions: {node} pos が無い"))?;
+            out.insert(
+                (node.clone(), route.to_string(), group.to_string()),
+                pos,
+            );
+        }
+    }
+    Ok(out)
+}
+
 fn read_json_file(path: &Path) -> Result<Value, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("read {}: {e}", path.display()))?;
@@ -462,7 +515,7 @@ fn read_json_file(path: &Path) -> Result<Value, String> {
 pub fn load_store(data_dir: &Path) -> Result<Store, String> {
     // メタ取得: kv_meta.json があればそこから、無ければ個別ファイルから
     let kv_meta_path = data_dir.join("kv_meta.json");
-    let (nodes_v, graph_v, fixed_v, info_v, matrix_v, fallback_allow_v);
+    let (nodes_v, graph_v, fixed_v, info_v, matrix_v, fallback_allow_v, route_positions_v);
     if kv_meta_path.exists() {
         let rows = read_json_file(&kv_meta_path)?;
         let mut map: HashMap<String, String> = HashMap::new();
@@ -493,6 +546,7 @@ pub fn load_store(data_dir: &Path) -> Result<Store, String> {
         info_v = get("M:info")?;
         matrix_v = get("M:matrix")?;
         fallback_allow_v = get("M:fallback_allow")?;
+        route_positions_v = get("M:route_positions")?;
     } else {
         let get_file = |name: &str| -> Result<Option<Value>, String> {
             let p = data_dir.join(name);
@@ -508,6 +562,7 @@ pub fn load_store(data_dir: &Path) -> Result<Store, String> {
         info_v = get_file("info.json")?;
         matrix_v = get_file("matrix.json")?;
         fallback_allow_v = get_file("fallback_allow.json")?;
+        route_positions_v = get_file("route_positions.json")?;
     }
 
     let nodes = nodes_v.as_ref().map(|v| parse_nodes(v)).unwrap_or_default();
@@ -526,6 +581,8 @@ pub fn load_store(data_dir: &Path) -> Result<Store, String> {
     let matrix = matrix_v.as_ref().map(|v| parse_matrix(v));
     let (fallback_allow, fallback_allow_base) =
         parse_fallback_allow(fallback_allow_v.as_ref())?;
+    let route_positions_exact =
+        parse_route_positions(route_positions_v.as_ref())?;
 
     // ペア表シャード 0..255
     let mut outs: IndexMap<String, Vec<(String, [Option<PairFare>; 5])>, FxBuildHasher> = IndexMap::default();
@@ -605,6 +662,7 @@ pub fn load_store(data_dir: &Path) -> Result<Store, String> {
             matrix,
             fallback_allow,
             fallback_allow_base,
+            route_positions_exact,
         },
         graph,
         pairs: PairTable { outs, index },

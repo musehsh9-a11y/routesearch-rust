@@ -1210,6 +1210,22 @@ fn route_position_uncached(
     exclude: &str,
 ) -> Option<(f64, f64)> {
     let xm = node_meta(store, x)?;
+    // FIX80: 生成側のノード×路線位置表（強い証拠のみ収録済み）。
+    // JCT・双子ノードが接続する他路線上の位置を射影より優先する。
+    // ただし位置が端点自身の ord と一致する場合（端点のポータル
+    // 双子等）は符号が決まらないため証拠にせず、射影等の
+    // 次の証拠に落とす（佐原香取→外環三郷西で STN-060 の
+    // GAIKAN 位置=端点 ord が禁止側判定を塞いだ実測による）。
+    if let Some(pos) = store.meta.route_positions_exact.get(&(
+        x.to_string(),
+        route.to_string(),
+        group.to_string(),
+    )) {
+        let endpoint_ord = node_meta(store, exclude).and_then(|m| m.ord);
+        if endpoint_ord.map(|o| o != *pos).unwrap_or(true) {
+            return Some((*pos, 0.0));
+        }
+    }
     if xm.route == route && xm.ord_group.as_deref().unwrap_or("") == group {
         if let Some(ord) = xm.ord {
             return Some((ord, 0.0));
