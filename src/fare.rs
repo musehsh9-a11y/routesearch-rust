@@ -1200,6 +1200,12 @@ fn route_position_uncached(
     // 座標射影: 路線ポリライン（ord 昇順ノード列）への最近点の
     // 補間 ord。端区間では直線延長で外挿する（終端隣接の半ICで
     // 接続先が終端の外側にある場合の符号を取るため）。
+    // 射影guard（2026-12-27 戸田→福井北劣化の対処）: 射影先区間が
+    // 1km未満（JCT構内・ランプ形状で路線方向を表さない。美女木JCT
+    // →戸田区間は約0.16kmで西向き）または外挿 t が [-1, 2] の外
+    // （誤差増幅。浦和南の射影は t=3.72 で都心方向と誤算された）
+    // の区間は強い証拠に使わない。他区間で再射影し、それでも
+    // 決まらなければ None（未確認に倒す）。
     let (lat, lon) = (xm.lat?, xm.lon?);
     let cand = store
         .statics
@@ -1224,7 +1230,13 @@ fn route_position_uncached(
         if l2 == 0.0 {
             continue;
         }
+        if l2.sqrt() < 1.0 {
+            continue;
+        }
         let t = ((px - ax) * dx + (py - ay) * dy) / l2;
+        if !(-1.0..=2.0).contains(&t) {
+            continue;
+        }
         let tc = t.clamp(0.0, 1.0);
         let d = ((px - (ax + tc * dx)).powi(2) + (py - (ay + tc * dy)).powi(2)).sqrt();
         let pos = oa + t * (ob - oa);
@@ -1624,6 +1636,11 @@ fn path_direction_violation(
     from_id: &str,
     to_id: &str,
     path: &[String],
+    // 構造規則A（展開再訪）を適用するか。fallback/再試行候補のみ
+    // true（通常段の既存回答経路を落とさないため。吉岡温泉→三瀬は
+    // 通常段 base 候補がAで落ちると国道7号合成の採用条件も崩れて
+    // 正当回答が無回答化した）。規則Bは常時適用する。
+    apply_revisit_rule: bool,
 ) -> Option<(usize, &'static str)> {
     if path.len() < 2 {
         return None;
@@ -1722,6 +1739,480 @@ fn path_direction_violation(
             return Some((i, "expansion"));
         }
     }
+    // 構造規則A/B（2026-12-27 新規大回り「公式無回答・置換型」対処）。
+    // 候補段階で除外して次善探索へ回す（最終回答を無回答に固定
+    // しない）。規則Bは常時適用（調査実測で旧回答202件・正当16・
+    // 旧クリーン27への掛かりは0）。規則Aは fallback/再試行/救済
+    // 候補に絞る（apply_revisit_rule。旧回答202件中16件が近似展開
+    // で掛かり、通常段に適用すると吉岡温泉→三瀬の正当回答が
+    // 無回答化したため）。
+    structural_violation(store, graph, from_id, to_id, path, apply_revisit_rule)
+}
+
+/// 構造規則A（展開経路の再訪）＋B（置換型）。戻り値は
+/// (経路内位置, 種別)。位置は kv 圧縮段の遷移 ban 用に、
+/// 違反が現れる hop の終点 index を返す。
+fn structural_violation(
+    store: &Store,
+    graph: Option<&Graph>,
+    from_id: &str,
+    to_id: &str,
+    path: &[String],
+    apply_revisit_rule: bool,
+) -> Option<(usize, &'static str)> {
+    if path.len() < 2 {
+        return None;
+    }
+    // 規則B（置換型）を先に見る（位置が端点で ban 単位が明確）。
+    if let Some(v) = substitution_violation(store, graph, from_id, to_id, path) {
+        return Some(v);
+    }
+    if !apply_revisit_rule {
+        return None;
+    }
+    // 規則A: leg 内部まで展開した経路で端点以外のノード再訪。
+    // 跳躍 hop はグラフ最短路で展開する（エンジン内部の leg 経路
+    // そのものではない近似だが、跳躍 leg の実経路は保持されて
+    // いないため。ord 区間展開は地理順でない路線で見かけの再訪を
+    // 出すため使わない）。端点ノードだけの再訪（隣接IC折り返しの
+    // オーバーシュート、東大阪南⇔八尾型）は免除する。
+    let g = graph?;
+    let mut expanded: Vec<(String, usize)> = vec![(path[0].clone(), 0)];
+    for i in 0..path.len() - 1 {
+        let (u, v) = (&path[i], &path[i + 1]);
+        if u == v {
+            continue;
+        }
+        let direct = g
+            .adj
+            .get(u)
+            .map(|es| es.iter().any(|e| &e.to == v))
+            .unwrap_or(false);
+        let portal = store
+            .statics
+            .portal_adj
+            .get(u)
+            .map(|peers| peers.iter().any(|p| p == v))
+            .unwrap_or(false);
+        if direct || portal || !g.adj.contains_key(u) || !g.adj.contains_key(v) {
+            expanded.push((v.clone(), i + 1));
+            continue;
+        }
+        match expansion_shortest_path(g, u, v) {
+            Some(sp) if sp.len() >= 2 => {
+                for n in &sp[1..] {
+                    expanded.push((n.clone(), i + 1));
+                }
+            }
+            _ => expanded.push((v.clone(), i + 1)),
+        }
+    }
+    let mut seen: HashSet<&str> = HashSet::new();
+    for (idx, (node, pos)) in expanded.iter().enumerate() {
+        if idx > 0 && expanded[idx - 1].0 == *node {
+            continue;
+        }
+        if !seen.insert(node.as_str()) {
+            if node == from_id || node == to_id {
+                continue;
+            }
+            // JCT・接続ノードだけの再訪は免除する。一般出入が無く
+            // 連続走行のまま2回通ることは物理的に可能で、料金も
+            // 連続走行として正しい（吉岡温泉→三瀬の base 候補は
+            // 鶴岡JCT再訪のみで、これを落とすと国道7号合成の採用
+            // 条件も崩れて正当回答が無回答化した）。除外するのは
+            // ICでの折り返し（退出・再進入を連続走行料金で価格付け
+            // する足寄→白糠・戸田→戸田西型）を含む再訪。
+            let kind = node_meta(store, node)
+                .map(|m| m.kind.as_str())
+                .or_else(|| g.node_meta.get(node).map(|m| m.kind.as_str()));
+            if kind == Some("jct") || kind == Some("connection") {
+                continue;
+            }
+            return Some((*pos, "expanded_revisit"));
+        }
+    }
+    None
+}
+
+/// 同一路線（route, ord_group）のノード列（ord 昇順、メモ化）。
+fn route_nodes(
+    store: &Store,
+    route: &str,
+    group: &str,
+) -> std::rc::Rc<Vec<(String, f64)>> {
+    use std::cell::RefCell;
+    thread_local! {
+        static ROUTE_NODES_CACHE: RefCell<HashMap<(String, String, String), std::rc::Rc<Vec<(String, f64)>>, FxBuildHasher>> =
+            RefCell::new(HashMap::default());
+    }
+    let key = (
+        store.meta.data_version.clone(),
+        route.to_string(),
+        group.to_string(),
+    );
+    if let Some(hit) = ROUTE_NODES_CACHE.with(|c| c.borrow().get(&key).cloned()) {
+        return hit;
+    }
+    let mut nodes: Vec<(String, f64)> = store
+        .meta
+        .nodes
+        .iter()
+        .filter(|n| {
+            n.route == route
+                && n.ord_group.as_deref().unwrap_or("") == group
+                && n.ord.is_some()
+        })
+        .map(|n| (n.id.clone(), n.ord.unwrap()))
+        .collect();
+    nodes.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    let rc = std::rc::Rc::new(nodes);
+    ROUTE_NODES_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        if cache.len() >= 1024 {
+            cache.clear();
+        }
+        cache.insert(key, rc.clone());
+    });
+    rc
+}
+
+/// 方向を無視した最短路（グラフ辺＋同路線隣接＋ポータル）で
+/// other から endpoint へ接近する際の、endpoint 直前のノード。
+/// endpoint の隣接ノードを源とする多源 Dijkstra で「どの隣接
+/// ノード経由で到達するか」を全ノード分ラベル付けし、endpoint
+/// ごとにメモ化する（OD ごとに Dijkstra を回さないため）。
+fn approach_predecessor(
+    store: &Store,
+    graph: Option<&Graph>,
+    endpoint: &str,
+    other: &str,
+) -> Option<String> {
+    use std::cell::RefCell;
+    // 拡張グラフ（ノード index 化した隣接表）。データ版＋graph_id
+    // が変わったら作り直す。
+    struct ApproachGraph {
+        key: (String, Option<u64>, u64),
+        ids: Vec<String>,
+        idx: HashMap<String, usize, FxBuildHasher>,
+        adj: Vec<Vec<(usize, f64)>>,
+    }
+    thread_local! {
+        static APPROACH_GRAPH: RefCell<Option<std::rc::Rc<ApproachGraph>>> =
+            const { RefCell::new(None) };
+        static APPROACH_LABELS: RefCell<HashMap<(String, Option<u64>, u64, String), std::rc::Rc<Vec<i32>>, FxBuildHasher>> =
+            RefCell::new(HashMap::default());
+    }
+    let key = (
+        store.meta.data_version.clone(),
+        graph.map(|g| g.graph_id()),
+        store.statics.id,
+    );
+    let ag = APPROACH_GRAPH.with(|cell| {
+        let mut cell = cell.borrow_mut();
+        if let Some(existing) = cell.as_ref() {
+            if existing.key == key {
+                return existing.clone();
+            }
+        }
+        let mut ids: Vec<String> = Vec::new();
+        let mut idx: HashMap<String, usize, FxBuildHasher> = HashMap::default();
+        let intern = |ids: &mut Vec<String>,
+                          idx: &mut HashMap<String, usize, FxBuildHasher>,
+                          id: &str|
+         -> usize {
+            if let Some(&i) = idx.get(id) {
+                return i;
+            }
+            let i = ids.len();
+            ids.push(id.to_string());
+            idx.insert(id.to_string(), i);
+            i
+        };
+        for n in &store.meta.nodes {
+            intern(&mut ids, &mut idx, &n.id);
+        }
+        if let Some(g) = graph {
+            for (u, entries) in &g.adj {
+                intern(&mut ids, &mut idx, u);
+                for e in entries {
+                    intern(&mut ids, &mut idx, &e.to);
+                }
+            }
+        }
+        for (u, peers) in &store.statics.portal_adj {
+            intern(&mut ids, &mut idx, u);
+            for p in peers {
+                intern(&mut ids, &mut idx, p);
+            }
+        }
+        let mut adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); ids.len()];
+        let add_edge = |adj: &mut Vec<Vec<(usize, f64)>>, a: usize, b: usize, w: f64| {
+            if a != b {
+                adj[a].push((b, w));
+                adj[b].push((a, w));
+            }
+        };
+        if let Some(g) = graph {
+            for (u, entries) in &g.adj {
+                let ui = idx[u.as_str()];
+                for e in entries {
+                    let vi = idx[e.to.as_str()];
+                    // adj は両方向に入っているため片方向だけ足す
+                    if ui < vi {
+                        add_edge(&mut adj, ui, vi, e.km.max(0.0));
+                    }
+                }
+            }
+        }
+        for (u, peers) in &store.statics.portal_adj {
+            let ui = idx[u.as_str()];
+            for p in peers {
+                let vi = idx[p.as_str()];
+                if ui < vi {
+                    add_edge(&mut adj, ui, vi, 0.0);
+                }
+            }
+        }
+        // 同路線隣接（ord 連続ノード）。都市高速などグラフ辺を持た
+        // ない路線の接続を表す。重みは座標距離。
+        let mut by_route: HashMap<(String, String), Vec<(f64, usize, f64, f64)>> =
+            HashMap::new();
+        for n in &store.meta.nodes {
+            if n.route.is_empty() {
+                continue;
+            }
+            if let (Some(ord), Some(lat), Some(lon)) = (n.ord, n.lat, n.lon) {
+                by_route
+                    .entry((n.route.clone(), n.ord_group.clone().unwrap_or_default()))
+                    .or_default()
+                    .push((ord, idx[n.id.as_str()], lat, lon));
+            }
+        }
+        for nodes in by_route.values_mut() {
+            nodes.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            for w in nodes.windows(2) {
+                let (_, ai, la, loa) = w[0];
+                let (_, bi, lb, lob) = w[1];
+                let kx = 111.32 * ((la + lb) / 2.0).to_radians().cos();
+                let d = ((loa - lob) * kx).powi(2) + ((la - lb) * 110.57).powi(2);
+                add_edge(&mut adj, ai, bi, d.sqrt());
+            }
+        }
+        let built = std::rc::Rc::new(ApproachGraph {
+            key: key.clone(),
+            ids,
+            idx,
+            adj,
+        });
+        *cell = Some(built.clone());
+        built
+    });
+    let endpoint_idx = *ag.idx.get(endpoint)?;
+    let other_idx = *ag.idx.get(other)?;
+    let label_key = (key.0.clone(), key.1, key.2, endpoint.to_string());
+    let labels = APPROACH_LABELS.with(|cell| {
+        let mut cell = cell.borrow_mut();
+        if let Some(hit) = cell.get(&label_key).cloned() {
+            return hit;
+        }
+        // 多源 Dijkstra: 源は endpoint の隣接ノード（ラベル=自身、
+        // 初期距離=辺重み）。endpoint 自身は通行不可（最短路が
+        // endpoint を通り過ぎて戻る形を防ぐ）。
+        let n = ag.ids.len();
+        let mut dist = vec![f64::INFINITY; n];
+        let mut label = vec![-1i32; n];
+        let mut heap: std::collections::BinaryHeap<(std::cmp::Reverse<u64>, usize)> =
+            std::collections::BinaryHeap::new();
+        for &(nb, w) in &ag.adj[endpoint_idx] {
+            if w < dist[nb] {
+                dist[nb] = w;
+                label[nb] = nb as i32;
+                heap.push((std::cmp::Reverse(w.to_bits()), nb));
+            }
+        }
+        while let Some((std::cmp::Reverse(bits), u)) = heap.pop() {
+            let d = f64::from_bits(bits);
+            if d > dist[u] {
+                continue;
+            }
+            for &(v, w) in &ag.adj[u] {
+                if v == endpoint_idx {
+                    continue;
+                }
+                let nd = d + w;
+                if nd < dist[v] - 1e-9 {
+                    dist[v] = nd;
+                    label[v] = label[u];
+                    heap.push((std::cmp::Reverse(nd.to_bits()), v));
+                }
+            }
+        }
+        let rc = std::rc::Rc::new(label);
+        if cell.len() >= 2048 {
+            cell.clear();
+        }
+        cell.insert(label_key, rc.clone());
+        rc
+    });
+    let pred = labels[other_idx];
+    if pred < 0 {
+        None
+    } else {
+        Some(ag.ids[pred as usize].clone())
+    }
+}
+
+/// 構造規則B（置換型）: 半IC端点について次の全てが揃う候補を
+/// 除外する（小牧→尾西型。公式は一宮西へ置換し尾西では答えない）。
+/// 1. 新経路の接近（entry）／退出（exit）符号は許可方向に合う。
+/// 2. 方向無視最短路ではその端点へ禁止方向から接近／退出する
+///    （相手は禁止側にいる）。
+/// 3. 禁止側に退出可能（entry側は進入可能）な最寄り代替ICがあり、
+///    新経路はそれを通らない。
+/// 4. 相手側の路線（ポータル双子路線含む）が端点路線と禁止側の
+///    JCTで直接交差する（transitions表）、または相手自体が端点
+///    路線の禁止側にいる。
+/// 条件4が無いと遠方ODで半ICへ回り込む正当経路（園原・三瀬・
+/// 柏原等）を大量に落とす（調査実測: 条件4なしでは正当16中7件・
+/// 旧クリーン27中9件が掛かる）。
+fn substitution_violation(
+    store: &Store,
+    graph: Option<&Graph>,
+    from_id: &str,
+    to_id: &str,
+    path: &[String],
+) -> Option<(usize, &'static str)> {
+    // (endpoint, other, entry側か, 経路位置)
+    let sides = [
+        (from_id, to_id, true, 0usize),
+        (to_id, from_id, false, path.len() - 1),
+    ];
+    for (endpoint, other, entry, pos) in sides {
+        let em = match node_meta(store, endpoint) {
+            Some(m) => m,
+            None => continue,
+        };
+        let dir = match if entry { em.entry_dir } else { em.exit_dir } {
+            Some(d) if d != 0.0 => d,
+            _ => continue,
+        };
+        let eord = match em.ord {
+            Some(o) => o,
+            None => continue,
+        };
+        if em.route.is_empty() {
+            continue;
+        }
+        let group = em.ord_group.as_deref().unwrap_or("");
+        // 条件1: 新経路の符号が許可方向に合う（強い証拠で確定する
+        // 場合のみ。未確認では除外しない）。
+        let neighbor = if entry { &path[1] } else { &path[path.len() - 2] };
+        if endpoint_strong_sign(store, graph, endpoint, neighbor, entry)
+            != Some(sign_i64(dir))
+        {
+            continue;
+        }
+        // 禁止側の ord 符号（端点から見た代替IC・交差JCTの側）。
+        // exit: 許可接近は -dir 側から、禁止側は +dir 側。
+        // entry: 許可退出は +dir 側へ、禁止側は -dir 側。
+        let forbidden_side = if entry { -sign_i64(dir) } else { sign_i64(dir) };
+        // 条件3: 禁止側の最寄り代替IC（退出/進入可能）があり、
+        // 新経路が通らない。
+        let nodes = route_nodes(store, &em.route, group);
+        let mut alt: Option<&(String, f64)> = None;
+        for cand in nodes.iter() {
+            let offset = cand.1 - eord;
+            if sign_i64(offset) != forbidden_side || cand.0 == endpoint {
+                continue;
+            }
+            let cm = match node_meta(store, &cand.0) {
+                Some(m) => m,
+                None => continue,
+            };
+            if cm.kind != "ic" && cm.kind != "smart_ic" {
+                continue;
+            }
+            // 代替ICは両方向に出入できるもの（full / etc_only）に
+            // 限る。半ICしか無い側（外環道東側等）では公式は迂回
+            // 経路で答えており、置換型ではない（佐原香取→外環
+            // 三郷西で実測。代替を半ICまで許すと正当な迂回回答を
+            // 落とす）。
+            let accessible = matches!(cm.access.as_deref(), Some("full") | Some("etc_only"))
+                && if entry {
+                    cm.entry.as_deref() != Some("no")
+                } else {
+                    cm.exit.as_deref() != Some("no")
+                };
+            if !accessible {
+                continue;
+            }
+            if alt
+                .map(|a| offset.abs() < (a.1 - eord).abs())
+                .unwrap_or(true)
+            {
+                alt = Some(cand);
+            }
+        }
+        let alt = match alt {
+            Some(a) => a,
+            None => continue,
+        };
+        if path.iter().any(|n| n == &alt.0) {
+            continue;
+        }
+        // 条件4: 相手路線が禁止側JCTで直接交差、または相手自体が
+        // 禁止側にいる。
+        let mut other_routes: Vec<String> = Vec::new();
+        if let Some(om) = node_meta(store, other) {
+            if !om.route.is_empty() {
+                other_routes.push(om.route.clone());
+            }
+        }
+        if let Some(peers) = store.statics.portal_adj.get(other) {
+            for p in peers {
+                if let Some(pm) = node_meta(store, p) {
+                    if !pm.route.is_empty() && !other_routes.contains(&pm.route) {
+                        other_routes.push(pm.route.clone());
+                    }
+                }
+            }
+        }
+        let other_on_forbidden_side = route_position(store, graph, other, &em.route, group, endpoint)
+            .map(|(p, proj_dist)| {
+                proj_dist <= 6.0 && sign_i64(p - eord) == forbidden_side
+            })
+            .unwrap_or(false);
+        let crosses = match graph {
+            Some(g) => nodes.iter().any(|(id, ord)| {
+                sign_i64(ord - eord) == forbidden_side
+                    && other_routes
+                        .iter()
+                        .any(|r| g.transition_routes_cross(id, &em.route, r))
+            }),
+            None => false,
+        };
+        if !other_on_forbidden_side && !crosses {
+            continue;
+        }
+        // 条件2: 方向無視最短路の接近／退出が禁止方向。
+        let pred = match approach_predecessor(store, graph, endpoint, other) {
+            Some(p) => p,
+            None => continue,
+        };
+        let pred_pos = match route_position(store, graph, &pred, &em.route, group, endpoint) {
+            Some((p, _)) => p,
+            None => continue,
+        };
+        let approach_sign = if entry {
+            sign_i64(pred_pos - eord)
+        } else {
+            sign_i64(eord - pred_pos)
+        };
+        if approach_sign == -sign_i64(dir) {
+            return Some((pos, "substitution"));
+        }
+    }
     None
 }
 
@@ -1795,6 +2286,14 @@ struct EndpointDir<'a> {
     etc_only: bool,
 }
 
+/// leg が旅程そのもの（a=出発端点・b=到着端点で peer が互いを
+/// 指す直接 OD leg）か。構造規則A/Bは旅程端点に対して定義される
+/// ため、leg 候補段階では直接 OD leg にだけ適用する（合成の
+/// 中間 leg は最終経路全体の検査で見る）。
+fn is_direct_od_leg(endpoint_dir: EndpointDir, a: &str, b: &str) -> bool {
+    endpoint_dir.entry_peer == Some(b) && endpoint_dir.exit_peer == Some(a)
+}
+
 /// 国道7号辺を禁止した制限準拠最短路（方向ゲートの代替路用、TS同一）。
 fn route7_banned_shortest(graph: &Graph, a: &str, b: &str) -> Option<(f64, Vec<String>)> {
     let (x, y) = ROUTE7_SPLIT_NODES;
@@ -1843,6 +2342,11 @@ fn compliant_shortest_leg(
         }
     }
     if graph.path_uses_restricted_pair(&path) {
+        return None;
+    }
+    if is_direct_od_leg(endpoint_dir, a, b)
+        && structural_violation(store, Some(graph), a, b, &path, fallback).is_some()
+    {
         return None;
     }
     let steps = graph.path_steps(&path);
@@ -2109,7 +2613,12 @@ fn leg_fare_uncached(
             // FIX69: 公表ペアでも端点方向に反する接近しか示せない
             // 場合は返さず、グラフ候補の代替経路を試す。
             // 物理検査: 表示経路が ns 区間等を通る場合は採用しない。
-            if dir_ok_path(&path) && physical_ok(graph, &path) {
+            // 構造規則A/B（直接 OD leg のみ）も同様に次善へ回す。
+            if dir_ok_path(&path)
+                && physical_ok(graph, &path)
+                && !(is_direct_od_leg(endpoint_dir, a, b)
+                    && structural_violation(store, graph, a, b, &path, fallback).is_some())
+            {
                 return Some(LegResult {
                     fares: FareSet {
                         normal: pair.n,
@@ -2283,6 +2792,14 @@ fn leg_fare_uncached(
         for cand in cands {
             // 物理検査: 再訪・即時Uターン・ns区間を含む候補は除外する。
             if !physical_ok(Some(graph), &cand.1) {
+                continue;
+            }
+            // 構造規則A/B: 直接 OD leg の候補は旅程端点に対して
+            // 判定し、違反候補を除外して次善候補を選ぶ。
+            if is_direct_od_leg(endpoint_dir, a, b)
+                && structural_violation(store, Some(graph), a, b, &cand.1, fallback).is_some()
+            {
+                *saw_dir_invalid = true;
                 continue;
             }
             // FIX69: 端点方向に反する候補は除外し、次の候補を試す。
@@ -3416,7 +3933,7 @@ fn compose_run(
                 if v == to {
                     let mut full = u.rec.path.clone();
                     full.extend_from_slice(&tail);
-                    if path_direction_violation(store, graph, from, to, &full).is_some() {
+                    if path_direction_violation(store, graph, from, to, &full, fallback).is_some() {
                         continue;
                     }
                 }
@@ -3567,7 +4084,7 @@ fn compose_run(
                 }
             }
             // 最終 leg では経路全体の方向違反で判定する（次善探索）。
-            if v == to && path_direction_violation(store, graph, from, to, &path).is_some() {
+            if v == to && path_direction_violation(store, graph, from, to, &path, fallback).is_some() {
                 continue;
             }
             let mut legs = rec.legs.clone();
@@ -3633,6 +4150,8 @@ fn compose_kv_chain(
     // banned 再試行を許すか。最終段（全段無回答時の救済）でのみ
     // true。通常段では初回チェーンのみで、既存回答を置き換えない。
     allow_retry: bool,
+    // 構造規則Aの適用範囲（救済段では fallback=false でも true）。
+    revisit_scope: bool,
 ) -> Option<CompResult> {
     let fixed = store.meta.fixed.as_ref();
     if graph.is_none() && fixed.is_none() {
@@ -3738,6 +4257,7 @@ fn compose_kv_chain(
                 b_prime_aware,
                 fallback,
                 allow_retry,
+                revisit_scope,
                 region_of,
                 portal_adj,
                 flat_members,
@@ -3762,6 +4282,7 @@ fn kv_chain_run(
     b_prime_aware: bool,
     fallback: bool,
     allow_retry: bool,
+    revisit_scope: bool,
     region_of: &IndexMap<String, String>,
     portal_adj: &IndexMap<String, Vec<String>>,
     flat_members: &IndexMap<String, Vec<String>>,
@@ -3790,7 +4311,18 @@ fn kv_chain_run(
     );
     let final_key = tree.first_pop.get(to)?.clone();
     let (result, mut ban_edge) = kv_price_path(
-        store, graph, from, to, vc, mode, fallback, region_of, pair_net_of_kv, &tree, final_key,
+        store,
+        graph,
+        from,
+        to,
+        vc,
+        mode,
+        fallback,
+        fallback || revisit_scope,
+        region_of,
+        pair_net_of_kv,
+        &tree,
+        final_key,
     );
     if result.is_some() {
         return result;
@@ -3835,8 +4367,20 @@ fn kv_chain_run(
             Some(k) => k.clone(),
             None => break,
         };
+        // banned 再試行候補には構造規則Aを常時適用する。
         let (result, next_ban) = kv_price_path(
-            store, graph, from, to, vc, mode, fallback, region_of, pair_net_of_kv, &tree, final_key,
+            store,
+            graph,
+            from,
+            to,
+            vc,
+            mode,
+            fallback,
+            true,
+            region_of,
+            pair_net_of_kv,
+            &tree,
+            final_key,
         );
         if result.is_some() {
             return result;
@@ -4264,6 +4808,7 @@ fn kv_price_path(
     vc: VehicleClass,
     mode: ComposeMode,
     fallback: bool,
+    apply_revisit_rule: bool,
     region_of: &IndexMap<String, String>,
     pair_net_of_kv: &dyn Fn(&str, &str) -> Option<String>,
     tree: &KvTree,
@@ -4568,7 +5113,9 @@ fn kv_price_path(
             return (None, ban_for_leg(i));
         }
     }
-    if let Some((pos, _kind)) = path_direction_violation(store, graph, from, to, &path) {
+    if let Some((pos, _kind)) =
+        path_direction_violation(store, graph, from, to, &path, apply_revisit_rule)
+    {
         let leg_idx = path_leg.get(pos).copied().unwrap_or(0);
         return (None, ban_for_leg(leg_idx));
     }
@@ -4865,7 +5412,7 @@ fn get_fare_inner(
     }
 
     if rescue_only {
-        let comp = compose_kv_chain(store, graph, from, to, vc, fallback, true);
+        let comp = compose_kv_chain(store, graph, from, to, vc, fallback, true, true);
         if let Some(comp) = comp {
             if comp.fares.normal.is_some() || comp.fares.etc.is_some() {
                 let body = comp_to_body(store, graph, comp, vc);
@@ -4919,7 +5466,7 @@ fn get_fare_inner(
             // 代替経路（次善探索）を試す。方向判定修正:
             // fallback の有無によらず経路全体の方向違反で判定。
             let passed_ids: Vec<String> = passed.iter().map(|(id, _)| id.clone()).collect();
-            if path_direction_violation(store, graph, from, to, &passed_ids).is_none()
+            if path_direction_violation(store, graph, from, to, &passed_ids, fallback).is_none()
                 && physical_ok(graph, &passed_ids)
             {
                 return FareResult::Ok(FareBody {
@@ -5017,7 +5564,7 @@ fn get_fare_inner(
                         // 方向違反なら返さず代替経路を試す。
                         let passed_ids: Vec<String> =
                             passed.iter().map(|(id, _)| id.clone()).collect();
-                        if path_direction_violation(store, graph, from, to, &passed_ids)
+                        if path_direction_violation(store, graph, from, to, &passed_ids, fallback)
                             .is_none()
                             && physical_ok(graph, &passed_ids)
                         {
@@ -5128,7 +5675,7 @@ fn get_fare_inner(
                                 let mut ids: Vec<String> = vec![from.to_string()];
                                 ids.extend(leg.path.iter().cloned());
                                 ids.push(to.to_string());
-                                if path_direction_violation(store, graph, from, to, &ids)
+                                if path_direction_violation(store, graph, from, to, &ids, fallback)
                                     .is_some()
                                 {
                                     continue;
@@ -5284,7 +5831,7 @@ fn get_fare_inner(
         // 比較してから採用する（下記 pick_kv_or_comp）。
         // 再試行を止めると通常料金が上がる旧クリーン値上げ25件・
         // null化2件が出た（72f全OD、ablationで再試行停止が原因と確定）。
-        let comp = compose_kv_chain(store, graph, from, to, vc, fallback, true);
+        let comp = compose_kv_chain(store, graph, from, to, vc, fallback, true, false);
         stats::add(2, _t.elapsed().as_nanos());
         let comp = comp?;
         if (comp.fares.normal.is_some() || comp.fares.etc.is_some())
@@ -5335,7 +5882,10 @@ fn get_fare_inner(
         );
         stats::add(0, _t.elapsed().as_nanos());
         if let Some(leg) = leg {
-            if let Some(normal) = leg.fares.normal.filter(|_| physical_ok(graph, &leg.path)) {
+            if let Some(normal) = leg.fares.normal.filter(|_| {
+                physical_ok(graph, &leg.path)
+                    && structural_violation(store, graph, from, to, &leg.path, fallback).is_none()
+            }) {
                 return FareResult::Ok(FareBody {
                     source: "computed",
                     distance_km: Some(leg.dist),
@@ -6203,7 +6753,14 @@ fn get_fare_checked_attempt(
     {
         let passed_ids: Vec<String> = body.passed.iter().map(|(id, _)| id.clone()).collect();
         if let Some((_pos, kind)) =
-            path_direction_violation(store, graph, from, to, &passed_ids)
+            path_direction_violation(
+                store,
+                graph,
+                from,
+                to,
+                &passed_ids,
+                fallback || rescue_only,
+            )
         {
             let reason = if kind == "exit" {
                 format!("exit_direction_not_allowed: {to}")

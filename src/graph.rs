@@ -469,6 +469,25 @@ impl Graph {
         None
     }
 
+    /// transitions 表で node において路線 r1 と r2 が直接交差
+    /// （接続）するか。構造規則B（置換型）の条件4で使う。
+    pub fn transition_routes_cross(&self, node: &str, r1: &str, r2: &str) -> bool {
+        fn norm<'a>(r: &'a str) -> &'a str {
+            if r == "TWN_OKINAWA" {
+                "OKINAWA"
+            } else {
+                r
+            }
+        }
+        let (r1, r2) = (norm(r1), norm(r2));
+        match self.transitions_allow.get(node) {
+            Some(s) => {
+                s.contains(&format!("{r1}\0{r2}")) || s.contains(&format!("{r2}\0{r1}"))
+            }
+            None => false,
+        }
+    }
+
     pub fn facility_name(&self, node_id: &str) -> String {
         self.node_meta
             .get(node_id)
