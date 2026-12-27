@@ -202,7 +202,7 @@ pub struct GraphEdge {
 
 #[derive(Clone, Debug)]
 pub struct GraphData {
-    pub nodes: IndexMap<String, GraphNodeMeta>,
+    pub nodes: IndexMap<String, GraphNodeMeta, crate::types::FxBuildHasher>,
     pub edges: Vec<GraphEdge>,
     pub restricted_pairs: Vec<((String, String), (String, String))>,
     pub transitions: IndexMap<String, Vec<(String, String)>>,
@@ -239,10 +239,10 @@ pub struct PairNetwork {
 
 #[derive(Clone, Debug)]
 pub struct FixedData {
-    pub networks: IndexMap<String, FlatNetwork>,
-    pub node_network: IndexMap<String, String>,
-    pub gateways: Option<IndexMap<String, Vec<FixedGateway>>>,
-    pub pair_networks: Option<IndexMap<String, PairNetwork>>,
+    pub networks: IndexMap<String, FlatNetwork, crate::types::FxBuildHasher>,
+    pub node_network: IndexMap<String, String, crate::types::FxBuildHasher>,
+    pub gateways: Option<IndexMap<String, Vec<FixedGateway>, crate::types::FxBuildHasher>>,
+    pub pair_networks: Option<IndexMap<String, PairNetwork, crate::types::FxBuildHasher>>,
     pub portals: Option<Vec<FixedPortal>>,
 }
 
@@ -251,7 +251,7 @@ pub struct MatrixData {
     pub pairs: std::collections::HashMap<String, f64>,
     // endpoint_offsets は FIX44-A' で接続しないため保持のみ（未使用）
     #[allow(dead_code)]
-    pub endpoint_offsets: IndexMap<String, f64>,
+    pub endpoint_offsets: IndexMap<String, f64, crate::types::FxBuildHasher>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]

@@ -14,7 +14,7 @@ use std::path::Path;
 
 pub struct Meta {
     pub nodes: Vec<NodeMeta>,
-    pub node_by_id: HashMap<String, usize>,
+    pub node_by_id: HashMap<String, usize, FxBuildHasher>,
     pub graph_data: Option<GraphData>,
     pub fixed: Option<FixedData>,
     pub data_version: String,
@@ -23,7 +23,7 @@ pub struct Meta {
     /// (from, to, 車種idx) で、車種idx は VehicleClass::idx()
     /// (0=light, 1=ordinary, 2=medium, 3=large, 4=extra_large)。
     /// キーが無い旧データでは空 = フォールバック全面無効 (.68 挙動)。
-    pub fallback_allow: HashSet<(String, String, u8)>,
+    pub fallback_allow: HashSet<(String, String, u8), FxBuildHasher>,
     /// FIX70: allowlist の基準データ版 (M:fallback_allow の base)。
     /// 判定には使わず、データ検証・報告用に保持する。
     #[allow(dead_code)]
@@ -32,8 +32,8 @@ pub struct Meta {
 
 /// ペア表: from -> [(to, 車種別エントリ)]（記載順保持）+ 高速引き用索引
 pub struct PairTable {
-    pub outs: IndexMap<String, Vec<(String, [Option<PairFare>; 5])>>,
-    index: HashMap<(String, String), [Option<PairFare>; 5]>,
+    pub outs: IndexMap<String, Vec<(String, [Option<PairFare>; 5])>, FxBuildHasher>,
+    index: HashMap<String, HashMap<String, [Option<PairFare>; 5], FxBuildHasher>, FxBuildHasher>,
 }
 
 impl PairTable {
@@ -43,7 +43,8 @@ impl PairTable {
     }
     pub fn get_direct(&self, from: &str, to: &str, vc: VehicleClass) -> Option<PairFare> {
         self.index
-            .get(&(from.to_string(), to.to_string()))
+            .get(from)
+            .and_then(|tos| tos.get(to))
             .and_then(|classes| classes[vc.idx()])
     }
     pub fn outs_of(&self, from: &str) -> Option<&Vec<(String, [Option<PairFare>; 5])>> {
@@ -54,18 +55,18 @@ impl PairTable {
 /// クエリ非依存の静的構造（TS は呼び出しごとに再構築するが結果は同一。
 /// Rust では一度だけ構築して共有する。答え不変の高速化）。
 pub struct Statics {
-    pub region_of: IndexMap<String, String>,
-    pub portal_adj: IndexMap<String, Vec<String>>,
-    pub flat_members: IndexMap<String, Vec<String>>,
-    pub net_node_sets: IndexMap<String, HashSet<String>>,
-    pub identity_members: HashMap<String, Vec<String>>,
-    pub terminal_nets: IndexMap<String, PairNetwork>,
+    pub region_of: IndexMap<String, String, crate::types::FxBuildHasher>,
+    pub portal_adj: IndexMap<String, Vec<String>, crate::types::FxBuildHasher>,
+    pub flat_members: IndexMap<String, Vec<String>, crate::types::FxBuildHasher>,
+    pub net_node_sets: IndexMap<String, HashSet<String, FxBuildHasher>, FxBuildHasher>,
+    pub identity_members: HashMap<String, Vec<String>, FxBuildHasher>,
+    pub terminal_nets: IndexMap<String, PairNetwork, crate::types::FxBuildHasher>,
     /// 方向判定用の路線位置表: (route, ord_group) -> ord 昇順の
     /// (ord, lat, lon) 列。JCT・都市高速ノードなど路線メタを持たない
     /// ノードの路線上の位置を座標射影で推定するために使う
     /// （2026-12-27 方向判定修正。データ生成側のノード×路線位置表が
     /// 無い範囲のエンジン側補完）。
-    pub route_positions: HashMap<(String, String), Vec<(f64, f64, f64)>>,
+    pub route_positions: HashMap<(String, String), Vec<(f64, f64, f64)>, FxBuildHasher>,
     pub id: u64,
 }
 
@@ -83,7 +84,7 @@ pub struct RouteInfo {
     pub pair_net_size: HashMap<String, usize>,
 }
 
-fn build_route_info(nodes: &[NodeMeta], node_by_id: &HashMap<String, usize>, fixed: &Option<FixedData>) -> RouteInfo {
+fn build_route_info(nodes: &[NodeMeta], node_by_id: &HashMap<String, usize, FxBuildHasher>, fixed: &Option<FixedData>) -> RouteInfo {
     let mut name_by_route: HashMap<String, String> = HashMap::new();
     let mut company_by_route: HashMap<String, String> = HashMap::new();
     for n in nodes {
@@ -214,7 +215,7 @@ fn parse_nodes(v: &Value) -> Vec<NodeMeta> {
 }
 
 fn parse_graph(v: &Value) -> GraphData {
-    let mut nodes: IndexMap<String, GraphNodeMeta> = IndexMap::new();
+    let mut nodes: IndexMap<String, GraphNodeMeta, crate::types::FxBuildHasher> = IndexMap::default();
     if let Some(obj) = v.get("nodes").and_then(|x| x.as_object()) {
         for (id, m) in obj {
             nodes.insert(
@@ -292,7 +293,7 @@ fn parse_graph(v: &Value) -> GraphData {
 }
 
 fn parse_fixed(v: &Value) -> FixedData {
-    let mut networks: IndexMap<String, FlatNetwork> = IndexMap::new();
+    let mut networks: IndexMap<String, FlatNetwork, crate::types::FxBuildHasher> = IndexMap::default();
     if let Some(obj) = v.get("networks").and_then(|x| x.as_object()) {
         for (id, net) in obj {
             let parse_fares = |key: &str| {
@@ -317,14 +318,14 @@ fn parse_fixed(v: &Value) -> FixedData {
             );
         }
     }
-    let mut node_network: IndexMap<String, String> = IndexMap::new();
+    let mut node_network: IndexMap<String, String, crate::types::FxBuildHasher> = IndexMap::default();
     if let Some(obj) = v.get("node_network").and_then(|x| x.as_object()) {
         for (node, net) in obj {
             node_network.insert(node.clone(), s(net));
         }
     }
     let gateways = v.get("gateways").and_then(|g| g.as_object()).map(|obj| {
-        let mut out: IndexMap<String, Vec<FixedGateway>> = IndexMap::new();
+        let mut out: IndexMap<String, Vec<FixedGateway>, crate::types::FxBuildHasher> = IndexMap::default();
         for (net, list) in obj {
             let mut gws = Vec::new();
             if let Some(arr) = list.as_array() {
@@ -343,7 +344,7 @@ fn parse_fixed(v: &Value) -> FixedData {
         .get("pair_networks")
         .and_then(|g| g.as_object())
         .map(|obj| {
-            let mut out: IndexMap<String, PairNetwork> = IndexMap::new();
+            let mut out: IndexMap<String, PairNetwork, crate::types::FxBuildHasher> = IndexMap::default();
             for (net, info) in obj {
                 let nodes = info
                     .get("nodes")
@@ -386,7 +387,7 @@ fn parse_matrix(v: &Value) -> MatrixData {
             }
         }
     }
-    let mut endpoint_offsets: IndexMap<String, f64> = IndexMap::new();
+    let mut endpoint_offsets: IndexMap<String, f64, crate::types::FxBuildHasher> = IndexMap::default();
     if let Some(obj) = v.get("endpoint_offsets").and_then(|x| x.as_object()) {
         for (k, val) in obj {
             if let Some(f) = val.as_f64() {
@@ -421,8 +422,8 @@ fn parse_pair_entry(v: &Value) -> PairFare {
 /// 復帰対象を落とさないようエラーにする。
 fn parse_fallback_allow(
     v: Option<&Value>,
-) -> Result<(HashSet<(String, String, u8)>, Option<String>), String> {
-    let mut out: HashSet<(String, String, u8)> = HashSet::new();
+) -> Result<(HashSet<(String, String, u8), FxBuildHasher>, Option<String>), String> {
+    let mut out: HashSet<(String, String, u8), FxBuildHasher> = HashSet::default();
     let v = match v {
         Some(v) => v,
         None => return Ok((out, None)),
@@ -510,7 +511,7 @@ pub fn load_store(data_dir: &Path) -> Result<Store, String> {
     }
 
     let nodes = nodes_v.as_ref().map(|v| parse_nodes(v)).unwrap_or_default();
-    let mut node_by_id = HashMap::new();
+    let mut node_by_id: HashMap<String, usize, FxBuildHasher> = HashMap::default();
     for (i, n) in nodes.iter().enumerate() {
         node_by_id.entry(n.id.clone()).or_insert(i);
     }
@@ -527,8 +528,8 @@ pub fn load_store(data_dir: &Path) -> Result<Store, String> {
         parse_fallback_allow(fallback_allow_v.as_ref())?;
 
     // ペア表シャード 0..255
-    let mut outs: IndexMap<String, Vec<(String, [Option<PairFare>; 5])>> = IndexMap::new();
-    let mut index: HashMap<(String, String), [Option<PairFare>; 5]> = HashMap::new();
+    let mut outs: IndexMap<String, Vec<(String, [Option<PairFare>; 5])>, FxBuildHasher> = IndexMap::default();
+    let mut index: HashMap<String, HashMap<String, [Option<PairFare>; 5], FxBuildHasher>, FxBuildHasher> = HashMap::default();
     for n in 0..256 {
         let p = data_dir.join(format!("kv_shards_{n:03}.json"));
         if !p.exists() {
@@ -580,7 +581,7 @@ pub fn load_store(data_dir: &Path) -> Result<Store, String> {
                                 }
                             }
                         }
-                        index.insert((from.clone(), to.clone()), entry);
+                        index.entry(from.clone()).or_default().insert(to.clone(), entry);
                         list.push((to.clone(), entry));
                     }
                 }
@@ -629,8 +630,8 @@ impl Store {
 pub fn terminal_pair_nets(
     fixed: &FixedData,
     graph: &Graph,
-) -> IndexMap<String, PairNetwork> {
-    let mut out: IndexMap<String, PairNetwork> = IndexMap::new();
+) -> IndexMap<String, PairNetwork, crate::types::FxBuildHasher> {
+    let mut out: IndexMap<String, PairNetwork, crate::types::FxBuildHasher> = IndexMap::default();
     let portal_list: &[FixedPortal] = fixed.portals.as_deref().unwrap_or(&[]);
     let mut portal_nodes: HashSet<&str> = HashSet::new();
     for p in portal_list {
@@ -659,7 +660,7 @@ pub fn terminal_pair_nets(
 
 fn build_statics(fixed: &Option<FixedData>, graph: Option<&Graph>, nodes: &[NodeMeta]) -> Statics {
     // region_of（fare.ts composeRun/composeKvChain と同一規則・挿入順）
-    let mut region_of: IndexMap<String, String> = IndexMap::new();
+    let mut region_of: IndexMap<String, String, crate::types::FxBuildHasher> = IndexMap::default();
     if let Some(graph) = graph {
         let mut comp: IndexMap<String, usize> = IndexMap::new();
         let mut cid = 0usize;
@@ -702,7 +703,7 @@ fn build_statics(fixed: &Option<FixedData>, graph: Option<&Graph>, nodes: &[Node
         }
     }
     // portal_adj
-    let mut portal_adj: IndexMap<String, Vec<String>> = IndexMap::new();
+    let mut portal_adj: IndexMap<String, Vec<String>, crate::types::FxBuildHasher> = IndexMap::default();
     if let Some(fixed) = fixed {
         if let Some(portals) = &fixed.portals {
             for p in portals {
@@ -725,13 +726,13 @@ fn build_statics(fixed: &Option<FixedData>, graph: Option<&Graph>, nodes: &[Node
             }
         }
     }
-    let mut flat_members: IndexMap<String, Vec<String>> = IndexMap::new();
+    let mut flat_members: IndexMap<String, Vec<String>, crate::types::FxBuildHasher> = IndexMap::default();
     if let Some(fixed) = fixed {
         for (node, net) in &fixed.node_network {
             flat_members.entry(net.clone()).or_default().push(node.clone());
         }
     }
-    let mut net_node_sets: IndexMap<String, HashSet<String>> = IndexMap::new();
+    let mut net_node_sets: IndexMap<String, HashSet<String, FxBuildHasher>, FxBuildHasher> = IndexMap::default();
     if let Some(fixed) = fixed {
         if let Some(pair_networks) = &fixed.pair_networks {
             for (net, info) in pair_networks {
@@ -740,8 +741,8 @@ fn build_statics(fixed: &Option<FixedData>, graph: Option<&Graph>, nodes: &[Node
         }
     }
     // 同一視成分
-    let mut id_parent: IndexMap<String, String> = IndexMap::new();
-    fn id_find(parent: &IndexMap<String, String>, x: &str) -> String {
+    let mut id_parent: IndexMap<String, String, crate::types::FxBuildHasher> = IndexMap::default();
+    fn id_find(parent: &IndexMap<String, String, crate::types::FxBuildHasher>, x: &str) -> String {
         let mut r = x.to_string();
         while parent[&r] != r {
             r = parent[&r].clone();
@@ -749,7 +750,7 @@ fn build_statics(fixed: &Option<FixedData>, graph: Option<&Graph>, nodes: &[Node
         r
     }
     {
-        let id_union = |parent: &mut IndexMap<String, String>, a: &str, b: &str| {
+        let id_union = |parent: &mut IndexMap<String, String, crate::types::FxBuildHasher>, a: &str, b: &str| {
             parent.entry(a.to_string()).or_insert_with(|| a.to_string());
             parent.entry(b.to_string()).or_insert_with(|| b.to_string());
             let ra = id_find(parent, a);
@@ -773,7 +774,7 @@ fn build_statics(fixed: &Option<FixedData>, graph: Option<&Graph>, nodes: &[Node
             }
         }
     }
-    let mut identity_members: HashMap<String, Vec<String>> = HashMap::new();
+    let mut identity_members: HashMap<String, Vec<String>, FxBuildHasher> = HashMap::default();
     {
         // TS identityMembers: idParent.keys() 順に root 一致を集める
         let mut by_root: HashMap<String, Vec<String>> = HashMap::new();
@@ -787,9 +788,9 @@ fn build_statics(fixed: &Option<FixedData>, graph: Option<&Graph>, nodes: &[Node
     }
     let terminal_nets = match (fixed, graph) {
         (Some(f), Some(g)) if f.pair_networks.is_some() => terminal_pair_nets(f, g),
-        _ => IndexMap::new(),
+        _ => IndexMap::default(),
     };
-    let mut route_positions: HashMap<(String, String), Vec<(f64, f64, f64)>> = HashMap::new();
+    let mut route_positions: HashMap<(String, String), Vec<(f64, f64, f64)>, FxBuildHasher> = HashMap::default();
     for n in nodes {
         if n.route.is_empty() {
             continue;

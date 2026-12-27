@@ -1129,6 +1129,17 @@ fn sign_i64(x: f64) -> i64 {
 /// 距離0（強い証拠）、座標射影は路線ポリラインまでの距離。
 /// exclude は端点自身（ポータル相手が端点そのものの場合は
 /// 位置が端点と一致して符号が決まらないため使わない）。
+fn hash_str_parts(parts: &[&str], extra: u64) -> u64 {
+    use std::hash::Hasher;
+    let mut h = FxHasher::default();
+    h.write_u64(extra);
+    for p in parts {
+        h.write(p.as_bytes());
+        h.write_u8(0xff);
+    }
+    h.finish()
+}
+
 fn route_position(
     store: &Store,
     graph: Option<&Graph>,
@@ -1141,18 +1152,31 @@ fn route_position(
     // （射影は路線ノード列の走査）。キーはデータ版を含む。
     use std::cell::RefCell;
     thread_local! {
-        static POS_CACHE: RefCell<HashMap<(String, Option<u64>, String, String, String, String), Option<(f64, f64)>, FxBuildHasher>> =
+        // キーはハッシュ化し、格納キーとの照合で正しさを保つ
+        // （ヒット時の String 複製を避ける。衝突時は再計算して置換）。
+        static POS_CACHE: RefCell<HashMap<u64, (String, Option<u64>, String, String, String, String, Option<(f64, f64)>), FxBuildHasher>> =
             RefCell::new(HashMap::default());
     }
-    let key = (
-        store.meta.data_version.clone(),
-        graph.map(|g| g.graph_id()),
-        x.to_string(),
-        route.to_string(),
-        group.to_string(),
-        exclude.to_string(),
+    let gid = graph.map(|g| g.graph_id());
+    let h = hash_str_parts(
+        &[&store.meta.data_version, x, route, group, exclude],
+        gid.unwrap_or(u64::MAX),
     );
-    if let Some(hit) = POS_CACHE.with(|c| c.borrow().get(&key).copied()) {
+    if let Some(hit) = POS_CACHE.with(|c| {
+        c.borrow().get(&h).and_then(|e| {
+            if e.0 == store.meta.data_version
+                && e.1 == gid
+                && e.2 == x
+                && e.3 == route
+                && e.4 == group
+                && e.5 == exclude
+            {
+                Some(e.6)
+            } else {
+                None
+            }
+        })
+    }) {
         return hit;
     }
     let result = route_position_uncached(store, graph, x, route, group, exclude);
@@ -1161,7 +1185,18 @@ fn route_position(
         if cache.len() >= 300_000 {
             cache.clear();
         }
-        cache.insert(key, result);
+        cache.insert(
+            h,
+            (
+                store.meta.data_version.clone(),
+                gid,
+                x.to_string(),
+                route.to_string(),
+                group.to_string(),
+                exclude.to_string(),
+                result,
+            ),
+        );
     });
     result
 }
@@ -1279,17 +1314,28 @@ fn endpoint_is_spur(
 ) -> bool {
     use std::cell::RefCell;
     thread_local! {
-        static SPUR_CACHE: RefCell<HashMap<(String, Option<u64>, String, bool, u64), bool, FxBuildHasher>> =
+        static SPUR_CACHE: RefCell<HashMap<u64, (String, Option<u64>, String, bool, u64, bool), FxBuildHasher>> =
             RefCell::new(HashMap::default());
     }
-    let key = (
-        store.meta.data_version.clone(),
-        graph.map(|g| g.graph_id()),
-        endpoint.to_string(),
-        entry,
-        dir.to_bits(),
+    let gid = graph.map(|g| g.graph_id());
+    let h = hash_str_parts(
+        &[&store.meta.data_version, endpoint],
+        gid.unwrap_or(u64::MAX) ^ dir.to_bits() ^ (entry as u64),
     );
-    if let Some(hit) = SPUR_CACHE.with(|c| c.borrow().get(&key).copied()) {
+    if let Some(hit) = SPUR_CACHE.with(|c| {
+        c.borrow().get(&h).and_then(|e| {
+            if e.0 == store.meta.data_version
+                && e.1 == gid
+                && e.2 == endpoint
+                && e.3 == entry
+                && e.4 == dir.to_bits()
+            {
+                Some(e.5)
+            } else {
+                None
+            }
+        })
+    }) {
         return hit;
     }
     let result = endpoint_is_spur_uncached(store, graph, endpoint, dir, entry);
@@ -1298,7 +1344,17 @@ fn endpoint_is_spur(
         if cache.len() >= 100_000 {
             cache.clear();
         }
-        cache.insert(key, result);
+        cache.insert(
+            h,
+            (
+                store.meta.data_version.clone(),
+                gid,
+                endpoint.to_string(),
+                entry,
+                dir.to_bits(),
+                result,
+            ),
+        );
     });
     result
 }
@@ -1631,7 +1687,7 @@ fn leg_reversal_infeasible(store: &Store, prev: &CompLeg, leg: &CompLeg) -> bool
     if prev.to != leg.from {
         return false;
     }
-    match (prev.leg.exit_sign, leg.leg.entry_sign) {
+    match (prev.exit_sign, leg.entry_sign) {
         (Some(s1), Some(s2)) if s1 != 0 && s2 != 0 && s1 != s2 => {
             // 符号が同一路線上のものか確認する（ジャンクション
             // ノードの路線で両符号が定義されている場合のみ）
@@ -2082,6 +2138,138 @@ fn approach_predecessor(
     }
 }
 
+/// 構造規則Bの条件3（代替IC）+条件4（交差/相手位置）は経路に
+/// 依存しないため (endpoint, other, entry) でメモ化する。
+/// 戻り値は条件を満たす場合の代替IC id。
+#[allow(clippy::too_many_arguments)]
+fn substitution_alt_cond4(
+    store: &Store,
+    graph: Option<&Graph>,
+    endpoint: &str,
+    other: &str,
+    entry: bool,
+    em: &NodeMeta,
+    eord: f64,
+    forbidden_side: i64,
+    group: &str,
+) -> Option<String> {
+    use std::cell::RefCell;
+    thread_local! {
+        static SUBST_CACHE: RefCell<HashMap<u64, (String, Option<u64>, String, String, bool, Option<String>), FxBuildHasher>> =
+            RefCell::new(HashMap::default());
+    }
+    let gid = graph.map(|g| g.graph_id());
+    let h = hash_str_parts(
+        &[&store.meta.data_version, endpoint, other],
+        gid.unwrap_or(u64::MAX) ^ (entry as u64),
+    );
+    if let Some(hit) = SUBST_CACHE.with(|c| {
+        c.borrow().get(&h).and_then(|e| {
+            if e.0 == store.meta.data_version
+                && e.1 == gid
+                && e.2 == endpoint
+                && e.3 == other
+                && e.4 == entry
+            {
+                Some(e.5.clone())
+            } else {
+                None
+            }
+        })
+    }) {
+        return hit;
+    }
+    let result = (|| -> Option<String> {
+        let nodes = route_nodes(store, &em.route, group);
+        let mut alt: Option<&(String, f64)> = None;
+        for cand in nodes.iter() {
+            let offset = cand.1 - eord;
+            if sign_i64(offset) != forbidden_side || cand.0 == endpoint {
+                continue;
+            }
+            let cm = match node_meta(store, &cand.0) {
+                Some(m) => m,
+                None => continue,
+            };
+            if cm.kind != "ic" && cm.kind != "smart_ic" {
+                continue;
+            }
+            let accessible = matches!(cm.access.as_deref(), Some("full") | Some("etc_only"))
+                && if entry {
+                    cm.entry.as_deref() != Some("no")
+                } else {
+                    cm.exit.as_deref() != Some("no")
+                };
+            if !accessible {
+                continue;
+            }
+            if alt
+                .map(|a| offset.abs() < (a.1 - eord).abs())
+                .unwrap_or(true)
+            {
+                alt = Some(cand);
+            }
+        }
+        let alt = alt?;
+        let mut other_routes: Vec<String> = Vec::new();
+        if let Some(om) = node_meta(store, other) {
+            if !om.route.is_empty() {
+                other_routes.push(om.route.clone());
+            }
+        }
+        if let Some(peers) = store.statics.portal_adj.get(other) {
+            for p in peers {
+                if let Some(pm) = node_meta(store, p) {
+                    if !pm.route.is_empty() && !other_routes.contains(&pm.route) {
+                        other_routes.push(pm.route.clone());
+                    }
+                }
+            }
+        }
+        let other_on_forbidden_side =
+            route_position(store, graph, other, &em.route, group, endpoint)
+                .map(|(p, proj_dist)| {
+                    proj_dist <= 6.0 && sign_i64(p - eord) == forbidden_side
+                })
+                .unwrap_or(false);
+        let crosses = match graph {
+            Some(g) => nodes.iter().any(|(id, ord)| {
+                sign_i64(ord - eord) == forbidden_side
+                    && other_routes
+                        .iter()
+                        .any(|r| g.transition_routes_cross(id, &em.route, r))
+            }),
+            None => false,
+        };
+        if !other_on_forbidden_side && !crosses {
+            return None;
+        }
+        Some(alt.0.clone())
+    })();
+    SUBST_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        if cache.len() >= 300_000 {
+            let mut n = 0usize;
+            cache.retain(|_, _| {
+                n += 1;
+                n % 2 == 0
+            });
+        }
+        cache.insert(
+            h,
+            (
+                store.meta.data_version.clone(),
+                gid,
+                endpoint.to_string(),
+                other.to_string(),
+                entry,
+                result.clone(),
+            ),
+        );
+    });
+    result
+}
+
 /// 構造規則B（置換型）: 半IC端点について次の全てが揃う候補を
 /// 除外する（小牧→尾西型。公式は一宮西へ置換し尾西では答えない）。
 /// 1. 新経路の接近（entry）／退出（exit）符号は許可方向に合う。
@@ -2136,82 +2324,22 @@ fn substitution_violation(
         // exit: 許可接近は -dir 側から、禁止側は +dir 側。
         // entry: 許可退出は +dir 側へ、禁止側は -dir 側。
         let forbidden_side = if entry { -sign_i64(dir) } else { sign_i64(dir) };
-        // 条件3: 禁止側の最寄り代替IC（退出/進入可能）があり、
-        // 新経路が通らない。
-        let nodes = route_nodes(store, &em.route, group);
-        let mut alt: Option<&(String, f64)> = None;
-        for cand in nodes.iter() {
-            let offset = cand.1 - eord;
-            if sign_i64(offset) != forbidden_side || cand.0 == endpoint {
-                continue;
-            }
-            let cm = match node_meta(store, &cand.0) {
-                Some(m) => m,
-                None => continue,
-            };
-            if cm.kind != "ic" && cm.kind != "smart_ic" {
-                continue;
-            }
-            // 代替ICは両方向に出入できるもの（full / etc_only）に
-            // 限る。半ICしか無い側（外環道東側等）では公式は迂回
-            // 経路で答えており、置換型ではない（佐原香取→外環
-            // 三郷西で実測。代替を半ICまで許すと正当な迂回回答を
-            // 落とす）。
-            let accessible = matches!(cm.access.as_deref(), Some("full") | Some("etc_only"))
-                && if entry {
-                    cm.entry.as_deref() != Some("no")
-                } else {
-                    cm.exit.as_deref() != Some("no")
-                };
-            if !accessible {
-                continue;
-            }
-            if alt
-                .map(|a| offset.abs() < (a.1 - eord).abs())
-                .unwrap_or(true)
-            {
-                alt = Some(cand);
-            }
-        }
-        let alt = match alt {
+        // 条件3+4（経路非依存部はメモ化）
+        let alt = match substitution_alt_cond4(
+            store,
+            graph,
+            endpoint,
+            other,
+            entry,
+            em,
+            eord,
+            forbidden_side,
+            group,
+        ) {
             Some(a) => a,
             None => continue,
         };
-        if path.iter().any(|n| n == &alt.0) {
-            continue;
-        }
-        // 条件4: 相手路線が禁止側JCTで直接交差、または相手自体が
-        // 禁止側にいる。
-        let mut other_routes: Vec<String> = Vec::new();
-        if let Some(om) = node_meta(store, other) {
-            if !om.route.is_empty() {
-                other_routes.push(om.route.clone());
-            }
-        }
-        if let Some(peers) = store.statics.portal_adj.get(other) {
-            for p in peers {
-                if let Some(pm) = node_meta(store, p) {
-                    if !pm.route.is_empty() && !other_routes.contains(&pm.route) {
-                        other_routes.push(pm.route.clone());
-                    }
-                }
-            }
-        }
-        let other_on_forbidden_side = route_position(store, graph, other, &em.route, group, endpoint)
-            .map(|(p, proj_dist)| {
-                proj_dist <= 6.0 && sign_i64(p - eord) == forbidden_side
-            })
-            .unwrap_or(false);
-        let crosses = match graph {
-            Some(g) => nodes.iter().any(|(id, ord)| {
-                sign_i64(ord - eord) == forbidden_side
-                    && other_routes
-                        .iter()
-                        .any(|r| g.transition_routes_cross(id, &em.route, r))
-            }),
-            None => false,
-        };
-        if !other_on_forbidden_side && !crosses {
+        if path.iter().any(|n| n == &alt) {
             continue;
         }
         // 条件2: 方向無視最短路の接近／退出が禁止方向。
@@ -2442,31 +2570,84 @@ fn leg_fare(
     fallback: bool,
     // FIX69/FIX70: 端点方向判定と OD 相手 (peer)。
     endpoint_dir: EndpointDir,
-) -> Option<LegResult> {
+) -> Option<std::rc::Rc<LegResult>> {
     use std::cell::RefCell;
     thread_local! {
         // FIX70: キャッシュキーに fallback と peer を含める。
         // 鶴岡国道7号方向ゲートは fallback=false でも peer に依存する
         // ため、peer は常にキーに入れる。graph_id は岩国辺を除いた
         // 変種グラフ（合成候補の岩国上限）との混線防止。
-        static LEG_CACHE: RefCell<HashMap<(Option<u64>, String, String, u8, bool, bool, bool, Option<String>, Option<String>, bool), Option<LegResult>, crate::types::FxBuildHasher>> =
+        // peer は判定区分でキー化する。leg 計算が peer に依存するのは
+        // entry/exit_verdict の peer 符号（entry/exit_peer_decision の
+        // 3区分で決まる。a/b がキーに含まれるため entry_dir の有無・
+        // spur かどうかは固定され、区分の合流は起きない）、
+        // peer の有無、直接 OD leg かどうかだけである。
+        // peer 無しは区分3として分ける。
+        static LEG_CACHE: RefCell<HashMap<u64, ((Option<u64>, String, String, u8, bool, bool, bool, u8, u8, bool, bool), Option<std::rc::Rc<LegResult>>), crate::types::FxBuildHasher>> =
             RefCell::new(HashMap::default());
     }
+    let entry_class: u8 = match endpoint_dir.entry_peer {
+        None => 3,
+        Some(peer) => match entry_peer_decision(store, graph, a, Some(peer)) {
+            Some(true) => 1,
+            Some(false) => 2,
+            None => 0,
+        },
+    };
+    let exit_class: u8 = match endpoint_dir.exit_peer {
+        None => 3,
+        Some(peer) => match exit_peer_decision(store, graph, b, Some(peer)) {
+            Some(true) => 1,
+            Some(false) => 2,
+            None => 0,
+        },
+    };
+    let gid = graph.map(|g| g.graph_id());
+    let direct = is_direct_od_leg(endpoint_dir, a, b);
+    let flags: u64 = (vc as u64)
+        | (fare_candidates as u64) << 8
+        | (compliant_fallback as u64) << 9
+        | (fallback as u64) << 10
+        | (entry_class as u64) << 11
+        | (exit_class as u64) << 13
+        | (direct as u64) << 15
+        | (endpoint_dir.etc_only as u64) << 16;
+    let h = hash_str_parts(&[a, b], gid.unwrap_or(u64::MAX) ^ flags.wrapping_mul(0x9e3779b97f4a7c15));
+    if let Some(hit) = LEG_CACHE.with(|c| {
+        c.borrow().get(&h).and_then(|(k, v)| {
+            if k.0 == gid
+                && k.1 == a
+                && k.2 == b
+                && k.3 == vc as u8
+                && k.4 == fare_candidates
+                && k.5 == compliant_fallback
+                && k.6 == fallback
+                && k.7 == entry_class
+                && k.8 == exit_class
+                && k.9 == direct
+                && k.10 == endpoint_dir.etc_only
+            {
+                Some(v.clone())
+            } else {
+                None
+            }
+        })
+    }) {
+        return hit;
+    }
     let key = (
-        graph.map(|g| g.graph_id()),
+        gid,
         a.to_string(),
         b.to_string(),
         vc as u8,
         fare_candidates,
         compliant_fallback,
         fallback,
-        endpoint_dir.entry_peer.map(|p| p.to_string()),
-        endpoint_dir.exit_peer.map(|p| p.to_string()),
+        entry_class,
+        exit_class,
+        direct,
         endpoint_dir.etc_only,
     );
-    if let Some(hit) = LEG_CACHE.with(|c| c.borrow().get(&key).cloned()) {
-        return hit;
-    }
     let mut result = leg_fare_uncached(
         store,
         graph,
@@ -2481,12 +2662,17 @@ fn leg_fare(
     if let Some(leg) = &mut result {
         fill_leg_signs(store, graph, leg, a, b);
     }
+    let result = result.map(std::rc::Rc::new);
     LEG_CACHE.with(|c| {
         let mut cache = c.borrow_mut();
         if cache.len() >= 300_000 {
-            cache.clear();
+            let mut n = 0usize;
+            cache.retain(|_, _| {
+                n += 1;
+                n % 2 == 0
+            });
         }
-        cache.insert(key, result.clone());
+        cache.insert(h, (key, result.clone()));
     });
     result
 }
@@ -3086,17 +3272,23 @@ fn leg_fare_uncached(
 
 #[derive(Clone)]
 struct CompLeg {
-    leg: LegResult,
+    leg: std::rc::Rc<LegResult>,
     from: String,
     to: String,
     flat_net: Option<String>,
     pair_net: Option<String>,
     portal: bool,
+    // leg 本体は Rc 共有のため符号は CompLeg 側に持つ
+    // （fill_leg_signs で埋める。値は従来 leg.entry/exit_sign と同一）。
+    entry_sign: Option<i64>,
+    exit_sign: Option<i64>,
 }
 
 impl CompLeg {
-    fn new(leg: LegResult, from: &str, to: &str) -> CompLeg {
+    fn new(leg: std::rc::Rc<LegResult>, from: &str, to: &str) -> CompLeg {
         CompLeg {
+            entry_sign: leg.entry_sign,
+            exit_sign: leg.exit_sign,
             leg,
             from: from.to_string(),
             to: to.to_string(),
@@ -3371,7 +3563,7 @@ fn compose_run(
     let region_of = &store.statics.region_of;
 
     // FIX41 activePairNets
-    let mut active_pair_nets: IndexMap<String, PairNetwork> = IndexMap::new();
+    let mut active_pair_nets: IndexMap<String, PairNetwork, crate::types::FxBuildHasher> = IndexMap::default();
     if let Some(pair_networks) = &fixed.pair_networks {
         let mut portal_nodes: HashSet<&str> = HashSet::new();
         if let Some(portals) = &fixed.portals {
@@ -3390,7 +3582,7 @@ fn compose_run(
             active_pair_nets.insert(net.clone(), info.clone());
         }
     }
-    let mut pair_nets_of: IndexMap<String, Vec<String>> = IndexMap::new();
+    let mut pair_nets_of: IndexMap<String, Vec<String>, crate::types::FxBuildHasher> = IndexMap::default();
     for (net, info) in &active_pair_nets {
         for node in &info.nodes {
             pair_nets_of.entry(node.clone()).or_default().push(net.clone());
@@ -3500,13 +3692,13 @@ fn compose_run(
     if vertices.len() > 240 {
         return None;
     }
-    let mut mates: IndexMap<String, Vec<String>> = IndexMap::new();
+    let mut mates: IndexMap<String, Vec<String>, crate::types::FxBuildHasher> = IndexMap::default();
     for v in &vertices {
         if let Some(r) = region_of.get(v) {
             mates.entry(r.clone()).or_default().push(v.clone());
         }
     }
-    let mut pair_mates: IndexMap<String, Vec<String>> = IndexMap::new();
+    let mut pair_mates: IndexMap<String, Vec<String>, crate::types::FxBuildHasher> = IndexMap::default();
     for v in &vertices {
         if let Some(nets) = pair_nets_of.get(v) {
             for net in nets {
@@ -3524,9 +3716,9 @@ fn compose_run(
         trip_from: &'a str,
         trip_to: &'a str,
         fallback: bool,
-        region_of: &'a IndexMap<String, String>,
-        pair_nets_of: &'a IndexMap<String, Vec<String>>,
-        portal_adj: &'a IndexMap<String, Vec<String>>,
+        region_of: &'a IndexMap<String, String, crate::types::FxBuildHasher>,
+        pair_nets_of: &'a IndexMap<String, Vec<String>, crate::types::FxBuildHasher>,
+        portal_adj: &'a IndexMap<String, Vec<String>, crate::types::FxBuildHasher>,
         cache: HashMap<String, Option<CompLeg>>,
     }
     impl<'a> LegEvaluator<'a> {
@@ -3542,7 +3734,8 @@ fn compose_run(
                 // 方向判定修正: fallback の有無によらず適用する。
                 // 違反候補を返して事後判定で全体を無回答化するのが
                 // C4件（中国豊中→土居等）の主因だった。
-                fill_leg_signs(self.store, self.graph, &mut leg.leg, u, v);
+                leg.entry_sign = leg_entry_sign(self.store, self.graph, u, v, &leg.leg.path);
+                leg.exit_sign = leg_exit_sign(self.store, self.graph, u, v, &leg.leg.path);
                 let full_path: Vec<String> = if leg.leg.path.first().map(|s| s.as_str()) == Some(u) {
                     leg.leg.path.clone()
                 } else {
@@ -3587,7 +3780,7 @@ fn compose_run(
                 .unwrap_or(false)
             {
                 return Some(CompLeg {
-                    leg: LegResult {
+                    leg: std::rc::Rc::new(LegResult {
                         fares: FareSet {
                             normal: Some(0.0),
                             etc: Some(0.0),
@@ -3599,12 +3792,14 @@ fn compose_run(
                         steps: Vec::new(),
                         entry_sign: None,
                         exit_sign: None,
-                    },
+                    }),
                     from: u.to_string(),
                     to: v.to_string(),
                     flat_net: None,
                     pair_net: None,
                     portal: true,
+                    entry_sign: None,
+                    exit_sign: None,
                 });
             }
             let ru = self.region_of.get(u).cloned();
@@ -3625,7 +3820,7 @@ fn compose_run(
                     return None;
                 }
                 return Some(CompLeg {
-                    leg: LegResult {
+                    leg: std::rc::Rc::new(LegResult {
                         fares: FareSet {
                             normal: pair.n,
                             etc: pair.e,
@@ -3637,19 +3832,21 @@ fn compose_run(
                         steps: Vec::new(),
                         entry_sign: None,
                         exit_sign: None,
-                    },
+                    }),
                     from: u.to_string(),
                     to: v.to_string(),
                     flat_net: None,
                     pair_net: Some(shared),
                     portal: false,
+                    entry_sign: None,
+                    exit_sign: None,
                 });
             }
             let ru = ru.unwrap();
             if ru.starts_with("G:") {
                 if !self.allow_graph_legs {
                     let leg = kv_only_leg(store, self.graph, u, v, self.vc)?;
-                    return Some(CompLeg::new(leg, u, v));
+                    return Some(CompLeg::new(std::rc::Rc::new(leg), u, v));
                 }
                 budget.evals += 1;
                 if budget.evals > budget.max_evals {
@@ -3683,7 +3880,7 @@ fn compose_run(
             if let Some(net) = ru.strip_prefix("F:") {
                 let fare = fixed.networks.get(net)?.fares[self.vc.idx()]?;
                 return Some(CompLeg {
-                    leg: LegResult {
+                    leg: std::rc::Rc::new(LegResult {
                         fares: FareSet {
                             normal: Some(fare),
                             etc: Some(fare),
@@ -3695,12 +3892,14 @@ fn compose_run(
                         steps: Vec::new(),
                         entry_sign: None,
                         exit_sign: None,
-                    },
+                    }),
                     from: u.to_string(),
                     to: v.to_string(),
                     flat_net: Some(net.to_string()),
                     pair_net: None,
                     portal: false,
+                    entry_sign: None,
+                    exit_sign: None,
                 });
             }
             let net = ru[2..].to_string();
@@ -3709,7 +3908,7 @@ fn compose_run(
                 return None;
             }
             Some(CompLeg {
-                leg: LegResult {
+                leg: std::rc::Rc::new(LegResult {
                     fares: FareSet {
                         normal: pair.n,
                         etc: pair.e,
@@ -3721,12 +3920,14 @@ fn compose_run(
                     steps: Vec::new(),
                     entry_sign: None,
                     exit_sign: None,
-                },
+                }),
                 from: u.to_string(),
                 to: v.to_string(),
                 flat_net: None,
                 pair_net: Some(net),
                 portal: false,
+                entry_sign: None,
+                exit_sign: None,
             })
         }
     }
@@ -4229,7 +4430,7 @@ fn compose_kv_chain(
     }
 
     // ペアネット多重所属
-    let mut pair_nets_of: IndexMap<String, Vec<String>> = IndexMap::new();
+    let mut pair_nets_of: IndexMap<String, Vec<String>, crate::types::FxBuildHasher> = IndexMap::default();
     let mut included_nets: Vec<String> = Vec::new();
     if let Some(fixed) = fixed {
         if let Some(pair_networks) = &fixed.pair_networks {
@@ -4240,7 +4441,7 @@ fn compose_kv_chain(
                     portal_nodes.insert(&p.b);
                 }
             }
-            let add_membership = |pair_nets_of: &mut IndexMap<String, Vec<String>>,
+            let add_membership = |pair_nets_of: &mut IndexMap<String, Vec<String>, crate::types::FxBuildHasher>,
                                       net: &str,
                                       nodes: &[String]| {
                 for node in nodes {
@@ -4347,9 +4548,9 @@ fn kv_chain_run(
     fallback: bool,
     allow_retry: bool,
     revisit_scope: bool,
-    region_of: &IndexMap<String, String>,
-    portal_adj: &IndexMap<String, Vec<String>>,
-    flat_members: &IndexMap<String, Vec<String>>,
+    region_of: &IndexMap<String, String, crate::types::FxBuildHasher>,
+    portal_adj: &IndexMap<String, Vec<String>, crate::types::FxBuildHasher>,
+    flat_members: &IndexMap<String, Vec<String>, crate::types::FxBuildHasher>,
     pair_net_of_kv: &dyn Fn(&str, &str) -> Option<String>,
     extra_key: &str,
 ) -> Option<CompResult> {
@@ -4472,9 +4673,9 @@ fn kv_tree_cached(
     fallback: bool,
     // FIX70: 入口 peer（本来の OD 相手）。最初の一歩判定にだけ効く。
     entry_peer: Option<&str>,
-    region_of: &IndexMap<String, String>,
-    portal_adj: &IndexMap<String, Vec<String>>,
-    flat_members: &IndexMap<String, Vec<String>>,
+    region_of: &IndexMap<String, String, crate::types::FxBuildHasher>,
+    portal_adj: &IndexMap<String, Vec<String>, crate::types::FxBuildHasher>,
+    flat_members: &IndexMap<String, Vec<String>, crate::types::FxBuildHasher>,
     pair_net_of_kv: &dyn Fn(&str, &str) -> Option<String>,
     extra_key: &str,
 ) -> std::rc::Rc<KvTree> {
@@ -4528,8 +4729,14 @@ fn kv_tree_cached(
     ));
     KV_CACHE.with(|c| {
         let mut cache = c.borrow_mut();
-        if cache.len() >= 64 {
-            cache.clear();
+        // 上限到達時は全消去せず半分だけ落とす（作業集合が上限を
+        // 超える起点で起点集約が崩れるのを防ぐ。答えは不変）。
+        if cache.len() >= 96 {
+            let mut n = 0usize;
+            cache.retain(|_, _| {
+                n += 1;
+                n % 2 == 0
+            });
         }
         cache.insert(key, tree.clone());
     });
@@ -4552,9 +4759,9 @@ fn kv_explore(
     // FIX70: 入口 peer（本来の OD 相手）。peer 符号が確定すれば
     // 最初の一歩の経路符号より優先する。出口 peer は from 自身。
     entry_peer: Option<&str>,
-    region_of: &IndexMap<String, String>,
-    portal_adj: &IndexMap<String, Vec<String>>,
-    flat_members: &IndexMap<String, Vec<String>>,
+    region_of: &IndexMap<String, String, crate::types::FxBuildHasher>,
+    portal_adj: &IndexMap<String, Vec<String>, crate::types::FxBuildHasher>,
+    flat_members: &IndexMap<String, Vec<String>, crate::types::FxBuildHasher>,
     pair_net_of_kv: &dyn Fn(&str, &str) -> Option<String>,
     // FIX69: 圧縮段で落ちた辺の禁止集合（`${kind}:${u}>${v}`）
     banned: &HashSet<String>,
@@ -4564,49 +4771,7 @@ fn kv_explore(
     let effective_node = |x: &str, net: &str| -> Option<String> {
         store.statics.effective_node(x, net)
     };
-
-    let format_state = |net: Option<&str>, start: &str, used: &IndexSet<String>| -> String {
-        let chain = match net {
-            None => String::new(),
-            Some(n) => format!("{n}\u{1}{start}"),
-        };
-        let mut used_sorted: Vec<&String> = used.iter().collect();
-        used_sorted.sort();
-        let used_csv = used_sorted
-            .iter()
-            .map(|s| s.as_str())
-            .collect::<Vec<_>>()
-            .join(",");
-        if chain.is_empty() && used_csv.is_empty() {
-            String::new()
-        } else {
-            format!("{chain}\u{2}{used_csv}")
-        }
-    };
-    let parse_state = |st: &str| -> ChainStatePub {
-        let (chain_part, used_part) = match st.find('\u{2}') {
-            Some(sep) => (&st[..sep], &st[sep + 1..]),
-            None => (st, ""),
-        };
-        let used: IndexSet<String> = if used_part.is_empty() {
-            IndexSet::new()
-        } else {
-            used_part.split(',').map(|s| s.to_string()).collect()
-        };
-        if chain_part.is_empty() {
-            return ChainStatePub {
-                net: None,
-                start: String::new(),
-                used,
-            };
-        }
-        let sep = chain_part.find('\u{1}').unwrap();
-        ChainStatePub {
-            net: Some(chain_part[..sep].to_string()),
-            start: chain_part[sep + 1..].to_string(),
-            used,
-        }
-    };
+    let _ = fallback;
 
     const MAX_POPS: i64 = 8000;
     const MAX_RELAX: i64 = 1_500_000;
@@ -4621,22 +4786,57 @@ fn kv_explore(
         String::new()
     } else {
         match region_of.get(from) {
-            Some(rf) if rf.starts_with("P:") => {
-                format_state(Some(&rf[2..]), from, &IndexSet::new())
-            }
+            Some(rf) if rf.starts_with("P:") => format_state_b(Some(&rf[2..]), from, ""),
             _ => String::new(),
         }
     };
     let start_key = key_of(from, &start_state);
-    let mut dist: HashMap<String, f64, FxBuildHasher> = HashMap::default();
-    let mut prev: HashMap<String, (String, ChainKind), FxBuildHasher> = HashMap::default();
-    let mut node_of: HashMap<String, String, FxBuildHasher> = HashMap::default();
-    let mut chain_of: HashMap<String, String, FxBuildHasher> = HashMap::default();
-    node_of.insert(start_key.clone(), from.to_string());
-    chain_of.insert(start_key.clone(), start_state);
-    dist.insert(start_key.clone(), 0.0);
-    let mut heap: Vec<(f64, String)> = Vec::new();
-    let heap_push = |heap: &mut Vec<(f64, String)>, d: f64, v: String| {
+
+    // 高速化: ノード・状態文字列を intern し、dist/prev/heap を
+    // 整数キーで回す。緩和順・改善判定・heap の同点処理は従来と
+    // 同一で、最後に KvTree の文字列マップへ戻す（答え不変）。
+    struct Entry {
+        node: u32,
+        state: u32,
+        dist: f64,
+        prev: Option<(u32, ChainKind)>,
+    }
+    let mut node_ids: Vec<String> = Vec::new();
+    let mut node_idx: HashMap<String, u32, FxBuildHasher> = HashMap::default();
+    let mut state_ids: Vec<String> = Vec::new();
+    let mut state_idx: HashMap<String, u32, FxBuildHasher> = HashMap::default();
+    let mut intern_node = |node_ids: &mut Vec<String>,
+                           node_idx: &mut HashMap<String, u32, FxBuildHasher>,
+                           s: &str|
+     -> u32 {
+        if let Some(&i) = node_idx.get(s) {
+            return i;
+        }
+        let i = node_ids.len() as u32;
+        node_ids.push(s.to_string());
+        node_idx.insert(s.to_string(), i);
+        i
+    };
+    let from_id = intern_node(&mut node_ids, &mut node_idx, from);
+    let start_state_id = {
+        let i = state_ids.len() as u32;
+        state_idx.insert(start_state.clone(), i);
+        state_ids.push(start_state);
+        i
+    };
+    let mut entries: Vec<Entry> = vec![Entry {
+        node: from_id,
+        state: start_state_id,
+        dist: 0.0,
+        prev: None,
+    }];
+    let mut key_map: HashMap<(u32, u32), u32, FxBuildHasher> = HashMap::default();
+    key_map.insert(
+        (from_id, if b_prime_aware { start_state_id } else { 0 }),
+        0,
+    );
+    let mut heap: Vec<(f64, u32)> = Vec::new();
+    let heap_push = |heap: &mut Vec<(f64, u32)>, d: f64, v: u32| {
         heap.push((d, v));
         let mut i = heap.len() - 1;
         while i > 0 {
@@ -4648,10 +4848,10 @@ fn kv_explore(
             i = p;
         }
     };
-    heap_push(&mut heap, 0.0, start_key.clone());
+    heap_push(&mut heap, 0.0, 0);
     let mut pops: i64 = 0;
     let mut relaxations: i64 = 0;
-    let mut first_pop: HashMap<String, String, FxBuildHasher> = HashMap::default();
+    let mut first_pop: HashMap<u32, u32, FxBuildHasher> = HashMap::default();
 
     while !heap.is_empty() {
         // heapPop（TS と同一アルゴリズム。swap_remove(0) は末尾を根へ移す点で同一）
@@ -4676,13 +4876,12 @@ fn kv_explore(
             }
         }
         let (d, k) = top;
-        if d > *dist.get(&k).unwrap_or(&f64::INFINITY) {
+        if d > entries[k as usize].dist {
             continue;
         }
-        let u = node_of.get(&k).unwrap().clone();
-        // TS は u==to で break してから pops を数える。宛先がこの pop なら成功、
-        // そうでなければ pops>MAX_POPS で中断。first_pop に記録してから判定する。
-        first_pop.entry(u.clone()).or_insert_with(|| k.clone());
+        let u_id = entries[k as usize].node;
+        let u = node_ids[u_id as usize].clone();
+        first_pop.entry(u_id).or_insert(k);
         // 宛先指定の再試行探索は宛先の初回popで確定するので打ち切る
         // （キャッシュ木は trip_to=None で全探索。答え不変）。
         if trip_to == Some(u.as_str()) {
@@ -4692,22 +4891,28 @@ fn kv_explore(
         if pops > MAX_POPS {
             break;
         }
-        let u_chain = chain_of.get(&k).cloned().unwrap_or_default();
+        let u_chain = state_ids[entries[k as usize].state as usize].clone();
         let u_prev_node: Option<String> = if b_prime_aware {
-            prev.get(&k).and_then(|(pk, _)| node_of.get(pk).cloned())
+            entries[k as usize]
+                .prev
+                .map(|(pk, _)| node_ids[entries[pk as usize].node as usize].clone())
         } else {
             None
         };
 
         // 緩和は適用順（ポータル→定額→グラフ→KV）を保ったままインライン適用する。
-        // 改善しない候補ではキー文字列を確保しない（答え不変）。
-        let apply_relax = |v: &str, w: f64, kind: ChainKind, chain: String,
-                               dist: &mut HashMap<String, f64, FxBuildHasher>,
-                               prev: &mut HashMap<String, (String, ChainKind), FxBuildHasher>,
-                               node_of: &mut HashMap<String, String, FxBuildHasher>,
-                               chain_of: &mut HashMap<String, String, FxBuildHasher>,
-                               heap: &mut Vec<(f64, String)>,
-                               relaxations: &mut i64| {
+        let apply_relax = |v: &str,
+                           w: f64,
+                           kind: ChainKind,
+                           chain: std::borrow::Cow<'_, str>,
+                           entries: &mut Vec<Entry>,
+                           key_map: &mut HashMap<(u32, u32), u32, FxBuildHasher>,
+                           node_ids: &mut Vec<String>,
+                           node_idx: &mut HashMap<String, u32, FxBuildHasher>,
+                           state_ids: &mut Vec<String>,
+                           state_idx: &mut HashMap<String, u32, FxBuildHasher>,
+                           heap: &mut Vec<(f64, u32)>,
+                           relaxations: &mut i64| {
             if let Some(prev_node) = &u_prev_node {
                 if v == prev_node.as_str() {
                     return;
@@ -4721,10 +4926,7 @@ fn kv_explore(
                 return;
             }
             // 最初の一歩（入口方向）と最後の一歩（出口方向）が
-            // 端点方向に反する遷移は使わない。方向判定修正:
-            // fallback の有無によらず、跳躍先位置の強い証拠
-            // （ポータル・射影等）でも判定する。peer 符号は
-            // 強い証拠が無い場合の次順位（entry_verdict 内）。
+            // 端点方向に反する遷移は使わない。
             if u == from {
                 let step_path = [from.to_string(), v.to_string()];
                 if entry_verdict(store, graph, from, &step_path, entry_peer)
@@ -4745,33 +4947,54 @@ fn kv_explore(
             }
             *relaxations += 1;
             let nd = d + w;
-            if b_prime_aware {
-                let vk = key_of(v, &chain);
-                if nd < *dist.get(&vk).unwrap_or(&f64::INFINITY) - 1e-9 {
-                    dist.insert(vk.clone(), nd);
-                    prev.insert(vk.clone(), (k.clone(), kind));
-                    node_of.insert(vk.clone(), v.to_string());
-                    chain_of.insert(vk.clone(), chain);
-                    heap_push(heap, nd, vk);
+            let v_id = if let Some(&i) = node_idx.get(v) {
+                i
+            } else {
+                let i = node_ids.len() as u32;
+                node_ids.push(v.to_string());
+                node_idx.insert(v.to_string(), i);
+                i
+            };
+            let state_id = if let Some(&i) = state_idx.get(chain.as_ref()) {
+                i
+            } else {
+                let i = state_ids.len() as u32;
+                state_idx.insert(chain.as_ref().to_string(), i);
+                state_ids.push(chain.into_owned());
+                i
+            };
+            let map_key = (v_id, if b_prime_aware { state_id } else { 0 });
+            match key_map.get(&map_key) {
+                Some(&eid) => {
+                    if nd < entries[eid as usize].dist - 1e-9 {
+                        entries[eid as usize].dist = nd;
+                        entries[eid as usize].prev = Some((k, kind));
+                        entries[eid as usize].state = state_id;
+                        heap_push(heap, nd, eid);
+                    }
                 }
-            } else if nd < *dist.get(v).unwrap_or(&f64::INFINITY) - 1e-9 {
-                let vk = v.to_string();
-                dist.insert(vk.clone(), nd);
-                prev.insert(vk.clone(), (k.clone(), kind));
-                node_of.insert(vk.clone(), v.to_string());
-                chain_of.insert(vk.clone(), chain);
-                heap_push(heap, nd, vk);
+                None => {
+                    let eid = entries.len() as u32;
+                    entries.push(Entry {
+                        node: v_id,
+                        state: state_id,
+                        dist: nd,
+                        prev: Some((k, kind)),
+                    });
+                    key_map.insert(map_key, eid);
+                    heap_push(heap, nd, eid);
+                }
             }
         };
         // ポータル
         if let Some(peers) = portal_adj.get(&u) {
             for v in peers {
                 let chain = if b_prime_aware {
-                    hop_state(&u_chain, &u, v, &parse_state, &format_state, &effective_node)
+                    hop_state(&u_chain, &u, v, &effective_node)
                 } else {
-                    String::new()
+                    std::borrow::Cow::Borrowed("")
                 };
-                apply_relax(v, 0.0, ChainKind::Portal, chain, &mut dist, &mut prev, &mut node_of, &mut chain_of, &mut heap, &mut relaxations);
+                apply_relax(v, 0.0, ChainKind::Portal, chain, &mut entries, &mut key_map, &mut node_ids, &mut node_idx, &mut state_ids, &mut state_idx, &mut heap, &mut relaxations);
             }
         }
         // 定額ネットワーク内
@@ -4782,11 +5005,11 @@ fn kv_explore(
                         for v in members {
                             if v != &u {
                                 let chain = if b_prime_aware {
-                                    flat_state(&u_chain, &parse_state, &format_state)
+                                    flat_state(&u_chain)
                                 } else {
-                                    String::new()
+                                    std::borrow::Cow::Borrowed("")
                                 };
-                                apply_relax(v, fare, ChainKind::Flat, chain, &mut dist, &mut prev, &mut node_of, &mut chain_of, &mut heap, &mut relaxations);
+                                apply_relax(v, fare, ChainKind::Flat, chain, &mut entries, &mut key_map, &mut node_ids, &mut node_idx, &mut state_ids, &mut state_idx, &mut heap, &mut relaxations);
                             }
                         }
                     }
@@ -4795,15 +5018,15 @@ fn kv_explore(
         }
         // グラフ辺
         if let Some(g) = graph {
-            if let Some(entries) = g.adj.get(&u) {
-                for e in entries {
+            if let Some(entries_g) = g.adj.get(&u) {
+                for e in entries_g {
                     let chain = if b_prime_aware {
-                        hop_state(&u_chain, &u, &e.to, &parse_state, &format_state, &effective_node)
+                        hop_state(&u_chain, &u, &e.to, &effective_node)
                     } else {
-                        String::new()
+                        std::borrow::Cow::Borrowed("")
                     };
                     let w = proxy_edge_weight(e, vc);
-                    apply_relax(&e.to, w, ChainKind::Graph, chain, &mut dist, &mut prev, &mut node_of, &mut chain_of, &mut heap, &mut relaxations);
+                    apply_relax(&e.to, w, ChainKind::Graph, chain, &mut entries, &mut key_map, &mut node_ids, &mut node_idx, &mut state_ids, &mut state_idx, &mut heap, &mut relaxations);
                 }
             }
         }
@@ -4824,10 +5047,10 @@ fn kv_explore(
                 };
                 if !b_prime_aware {
                     let chain = match pair_net_of_kv(&u, v) {
-                        Some(pnet) => format!("{pnet}\u{1}{u}"),
-                        None => String::new(),
+                        Some(pnet) => std::borrow::Cow::Owned(format!("{pnet}\u{1}{u}")),
+                        None => std::borrow::Cow::Borrowed(""),
                     };
-                    apply_relax(v, c, ChainKind::Kv, chain, &mut dist, &mut prev, &mut node_of, &mut chain_of, &mut heap, &mut relaxations);
+                    apply_relax(v, c, ChainKind::Kv, chain, &mut entries, &mut key_map, &mut node_ids, &mut node_idx, &mut state_ids, &mut state_idx, &mut heap, &mut relaxations);
                     continue;
                 }
                 let next_state = kv_state_next(
@@ -4838,13 +5061,11 @@ fn kv_explore(
                     v,
                     region_of,
                     net_node_sets,
-                    &parse_state,
-                    &format_state,
                     &effective_node,
                     pair_net_of_kv,
                 );
                 if let Some(next_state) = next_state {
-                    apply_relax(v, c, ChainKind::Kv, next_state, &mut dist, &mut prev, &mut node_of, &mut chain_of, &mut heap, &mut relaxations);
+                    apply_relax(v, c, ChainKind::Kv, next_state, &mut entries, &mut key_map, &mut node_ids, &mut node_idx, &mut state_ids, &mut state_idx, &mut heap, &mut relaxations);
                 }
             }
         }
@@ -4855,6 +5076,27 @@ fn kv_explore(
     }
     stats::add_count(4, pops as u64);
     stats::add_count(5, relaxations as u64);
+    // KvTree の文字列マップへ戻す。
+    let vk_of = |eid: u32| -> String {
+        let e = &entries[eid as usize];
+        key_of(
+            &node_ids[e.node as usize],
+            &state_ids[e.state as usize],
+        )
+    };
+    let mut prev: HashMap<String, (String, ChainKind), FxBuildHasher> = HashMap::default();
+    let mut node_of: HashMap<String, String, FxBuildHasher> = HashMap::default();
+    for (eid, e) in entries.iter().enumerate() {
+        let vk = vk_of(eid as u32);
+        node_of.insert(vk.clone(), node_ids[e.node as usize].clone());
+        if let Some((pk, kind)) = e.prev {
+            prev.insert(vk, (vk_of(pk), kind));
+        }
+    }
+    let first_pop: HashMap<String, String, FxBuildHasher> = first_pop
+        .into_iter()
+        .map(|(node, eid)| (node_ids[node as usize].clone(), vk_of(eid)))
+        .collect();
     KvTree {
         prev,
         node_of,
@@ -4873,7 +5115,7 @@ fn kv_price_path(
     mode: ComposeMode,
     fallback: bool,
     apply_revisit_rule: bool,
-    region_of: &IndexMap<String, String>,
+    region_of: &IndexMap<String, String, crate::types::FxBuildHasher>,
     pair_net_of_kv: &dyn Fn(&str, &str) -> Option<String>,
     tree: &KvTree,
     final_key: String,
@@ -4949,14 +5191,14 @@ fn kv_price_path(
                     let run_steps = g.path_steps(&run_path);
                     let run_fares = composed_route_fare(store, g, &run_path, &run_steps, vc);
                     if run_fares.normal.is_some() || run_fares.etc.is_some() {
-                        leg = Some(LegResult {
+                        leg = Some(std::rc::Rc::new(LegResult {
                             fares: run_fares,
                             dist: js_round(g.path_distance(&run_path) * 10.0) / 10.0,
                             path: run_path,
                             steps: run_steps,
                             entry_sign: None,
                             exit_sign: None,
-                        });
+                        }));
                     }
                 }
                 let leg = match leg {
@@ -4989,7 +5231,7 @@ fn kv_price_path(
                 }
                 let pair_net = pair_net_of_kv(&a, &b);
                 let leg = CompLeg {
-                    leg: LegResult {
+                    leg: std::rc::Rc::new(LegResult {
                         fares: FareSet {
                             normal: pair.n,
                             etc: pair.e,
@@ -5001,12 +5243,14 @@ fn kv_price_path(
                         steps: Vec::new(),
                         entry_sign: None,
                         exit_sign: None,
-                    },
+                    }),
                     from: a.clone(),
                     to: b.clone(),
                     flat_net: None,
                     pair_net,
                     portal: false,
+                    entry_sign: None,
+                    exit_sign: None,
                 };
                 // FIX69: ガードB' で落ちた場合はチェーン開始 leg を
                 // 禁止して別ポータルからの次善経路を試す。
@@ -5035,7 +5279,7 @@ fn kv_price_path(
                 let b = nodes_path[i + 1].clone();
                 leg_starts.push(i);
                 legs.push(CompLeg {
-                    leg: LegResult {
+                    leg: std::rc::Rc::new(LegResult {
                         fares: FareSet {
                             normal: Some(0.0),
                             etc: Some(0.0),
@@ -5047,12 +5291,14 @@ fn kv_price_path(
                         steps: Vec::new(),
                         entry_sign: None,
                         exit_sign: None,
-                    },
+                    }),
                     from: a,
                     to: b,
                     flat_net: None,
                     pair_net: None,
                     portal: true,
+                    entry_sign: None,
+                    exit_sign: None,
                 });
                 i += 1;
             }
@@ -5074,7 +5320,7 @@ fn kv_price_path(
                     j += 1;
                 }
                 let leg = CompLeg {
-                    leg: LegResult {
+                    leg: std::rc::Rc::new(LegResult {
                         fares: FareSet {
                             normal: Some(fare),
                             etc: Some(fare),
@@ -5086,12 +5332,14 @@ fn kv_price_path(
                         steps: Vec::new(),
                         entry_sign: None,
                         exit_sign: None,
-                    },
+                    }),
                     from: a.clone(),
                     to: nodes_path[j + 1].clone(),
                     flat_net: Some(net),
                     pair_net: None,
                     portal: false,
+                    entry_sign: None,
+                    exit_sign: None,
                 };
                 leg_starts.push(i);
                 if !push_leg_kv_chain(store, vc, region_of, &mut legs, leg) {
@@ -5106,7 +5354,8 @@ fn kv_price_path(
     }
     for leg in legs.iter_mut() {
         let (f, tt) = (leg.from.clone(), leg.to.clone());
-        fill_leg_signs(store, graph, &mut leg.leg, &f, &tt);
+        leg.entry_sign = leg_entry_sign(store, graph, &f, &tt, &leg.leg.path);
+        leg.exit_sign = leg_exit_sign(store, graph, &f, &tt, &leg.leg.path);
     }
     let mut normal = Some(0.0);
     let mut etc = Some(0.0);
@@ -5203,7 +5452,7 @@ fn kv_price_path(
 fn push_leg_kv_chain(
     store: &Store,
     vc: VehicleClass,
-    region_of: &IndexMap<String, String>,
+    region_of: &IndexMap<String, String, crate::types::FxBuildHasher>,
     legs: &mut Vec<CompLeg>,
     leg: CompLeg,
 ) -> bool {
@@ -5227,79 +5476,134 @@ fn push_leg_kv_chain(
     true
 }
 
-type ParseStateFn<'a> = &'a dyn Fn(&str) -> ChainStatePub;
-type FormatStateFn<'a> = &'a dyn Fn(Option<&str>, &str, &IndexSet<String>) -> String;
 type EffectiveNodeFn<'a> = &'a dyn Fn(&str, &str) -> Option<String>;
 
-pub struct ChainStatePub {
-    net: Option<String>,
-    start: String,
-    used: IndexSet<String>,
+// 状態文字列は従来形式のまま（"{net}\u1{start}\u2{used_csv}" 等）。
+// 高速化のため借用パースし、変化しない場合は確保しない。
+struct ParsedState<'a> {
+    net: Option<&'a str>,
+    start: &'a str,
+    used_csv: &'a str,
 }
 
-fn hop_state(
-    st: &str,
+fn parse_state_b(st: &str) -> ParsedState<'_> {
+    let (chain_part, used_part) = match st.find('\u{2}') {
+        Some(sep) => (&st[..sep], &st[sep + 1..]),
+        None => (st, ""),
+    };
+    if chain_part.is_empty() {
+        return ParsedState {
+            net: None,
+            start: "",
+            used_csv: used_part,
+        };
+    }
+    let sep = chain_part.find('\u{1}').unwrap();
+    ParsedState {
+        net: Some(&chain_part[..sep]),
+        start: &chain_part[sep + 1..],
+        used_csv: used_part,
+    }
+}
+
+fn format_state_b(net: Option<&str>, start: &str, used_csv: &str) -> String {
+    let chain = match net {
+        None => String::new(),
+        Some(n) => format!("{n}\u{1}{start}"),
+    };
+    if chain.is_empty() && used_csv.is_empty() {
+        String::new()
+    } else {
+        format!("{chain}\u{2}{used_csv}")
+    }
+}
+
+fn used_insert_csv(used_csv: &str, net: &str) -> String {
+    if used_csv.is_empty() {
+        return net.to_string();
+    }
+    let mut out = String::with_capacity(used_csv.len() + net.len() + 1);
+    let mut inserted = false;
+    for part in used_csv.split(',') {
+        if part == net {
+            return used_csv.to_string();
+        }
+        if !inserted && net < part {
+            if !out.is_empty() {
+                out.push(',');
+            }
+            out.push_str(net);
+            inserted = true;
+        }
+        if !out.is_empty() {
+            out.push(',');
+        }
+        out.push_str(part);
+    }
+    if !inserted {
+        out.push(',');
+        out.push_str(net);
+    }
+    out
+}
+
+fn used_contains_csv(used_csv: &str, net: &str) -> bool {
+    !used_csv.is_empty() && used_csv.split(',').any(|p| p == net)
+}
+
+fn hop_state<'a>(
+    st: &'a str,
     u: &str,
     v: &str,
-    parse_state: ParseStateFn,
-    format_state: FormatStateFn,
     effective_node: EffectiveNodeFn,
-) -> String {
-    let c = parse_state(st);
-    let net = match &c.net {
-        None => return st.to_string(),
-        Some(n) => n.clone(),
+) -> std::borrow::Cow<'a, str> {
+    let c = parse_state_b(st);
+    let net = match c.net {
+        None => return std::borrow::Cow::Borrowed(st),
+        Some(n) => n,
     };
-    let eu = effective_node(u, &net);
-    let ev = effective_node(v, &net);
+    let eu = effective_node(u, net);
+    let ev = effective_node(v, net);
     if eu.is_some() && eu == ev {
-        return st.to_string();
+        return std::borrow::Cow::Borrowed(st);
     }
-    let mut used = c.used.clone();
-    used.insert(net);
-    format_state(None, "", &used)
+    let used = used_insert_csv(c.used_csv, net);
+    std::borrow::Cow::Owned(format_state_b(None, "", &used))
 }
 
-fn flat_state(
-    st: &str,
-    parse_state: ParseStateFn,
-    format_state: FormatStateFn,
-) -> String {
-    let c = parse_state(st);
-    match &c.net {
-        None => st.to_string(),
+fn flat_state(st: &str) -> std::borrow::Cow<'_, str> {
+    let c = parse_state_b(st);
+    match c.net {
+        None => std::borrow::Cow::Borrowed(st),
         Some(net) => {
-            let mut used = c.used.clone();
-            used.insert(net.clone());
-            format_state(None, "", &used)
+            let used = used_insert_csv(c.used_csv, net);
+            std::borrow::Cow::Owned(format_state_b(None, "", &used))
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn kv_state_next(
+fn kv_state_next<'a>(
     store: &Store,
     vc: VehicleClass,
-    st: &str,
+    st: &'a str,
     u: &str,
     v: &str,
-    region_of: &IndexMap<String, String>,
-    net_node_sets: &IndexMap<String, HashSet<String>>,
-    parse_state: ParseStateFn,
-    format_state: FormatStateFn,
+    region_of: &IndexMap<String, String, crate::types::FxBuildHasher>,
+    net_node_sets: &IndexMap<String, HashSet<String, FxBuildHasher>, FxBuildHasher>,
     effective_node: EffectiveNodeFn,
     pair_net_of_kv: &dyn Fn(&str, &str) -> Option<String>,
-) -> Option<String> {
-    let c = parse_state(st);
-    let mut used = c.used.clone();
-    if let Some(net) = &c.net {
+) -> Option<std::borrow::Cow<'a, str>> {
+    let c = parse_state_b(st);
+    let mut used_csv: std::borrow::Cow<'_, str> = std::borrow::Cow::Borrowed(c.used_csv);
+    if let Some(net) = c.net {
         let eu = effective_node(u, net);
         let ev = effective_node(v, net);
         if let (Some(_eu), Some(ev)) = (eu, ev) {
-            if region_of.get(&c.start).map(|s| s.as_str()) == Some(format!("P:{net}").as_str()) {
+            if region_of.get(c.start).map(|s| s.as_str()) == Some(format!("P:{net}").as_str()) {
                 let direct_entry = store
                     .pairs
-                    .outs_of(&c.start)
+                    .outs_of(c.start)
                     .and_then(|outs| outs.iter().find(|(to, _)| to == &ev))
                     .and_then(|(_, classes)| classes[vc.idx()]);
                 match direct_entry {
@@ -5308,31 +5612,33 @@ fn kv_state_next(
                     _ => {}
                 }
             }
-            return Some(st.to_string());
+            return Some(std::borrow::Cow::Borrowed(st));
         }
-        used.insert(net.clone());
+        used_csv = std::borrow::Cow::Owned(used_insert_csv(c.used_csv, net));
     }
     let mut net = pair_net_of_kv(u, v);
     if net.is_none() {
         for cand in net_node_sets.keys() {
-            if effective_node(u, cand).is_some()
-                && effective_node(v, cand).is_some()
-            {
+            if effective_node(u, cand).is_some() && effective_node(v, cand).is_some() {
                 net = Some(cand.clone());
                 break;
             }
         }
     }
     let net = match net {
-        None => return Some(format_state(None, "", &used)),
+        None => return Some(std::borrow::Cow::Owned(format_state_b(None, "", &used_csv))),
         Some(n) => n,
     };
-    if used.contains(&net) {
+    if used_contains_csv(&used_csv, &net) {
         return None;
     }
     match effective_node(u, &net) {
-        None => Some(format_state(None, "", &used)),
-        Some(s0) => Some(format_state(Some(&net), &s0, &used)),
+        None => Some(std::borrow::Cow::Owned(format_state_b(None, "", &used_csv))),
+        Some(s0) => Some(std::borrow::Cow::Owned(format_state_b(
+            Some(&net),
+            &s0,
+            &used_csv,
+        ))),
     }
 }
 
@@ -5714,8 +6020,13 @@ fn get_fare_inner(
                     };
                     // 組み合わせ選択は選択基準（ETC→通常→距離）。
                     // 定額部分は通常・ETC同額のため leg 料金に加算して比較する。
-                    let mut best_combo: Option<(LegResult, f64, (f64, f64, f64), String, String)> =
-                        None;
+                    let mut best_combo: Option<(
+                        std::rc::Rc<LegResult>,
+                        f64,
+                        (f64, f64, f64),
+                        String,
+                        String,
+                    )> = None;
                     for ga in &from_points {
                         for gb in &to_points {
                             let leg = match leg_fare(

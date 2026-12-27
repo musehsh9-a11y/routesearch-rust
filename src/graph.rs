@@ -30,22 +30,23 @@ fn edge_key(u: &str, v: &str) -> String {
 pub type CandidatePath = (f64, Vec<String>, bool);
 
 pub struct Graph {
-    pub adj: IndexMap<String, Vec<AdjEntry>>,
-    pub node_meta: IndexMap<String, GraphNodeMeta>,
+    pub adj: IndexMap<String, Vec<AdjEntry>, crate::types::FxBuildHasher>,
+    pub node_meta: IndexMap<String, GraphNodeMeta, crate::types::FxBuildHasher>,
     /// ns 辺（有向、データ記載方向のまま）。adj には入れないが、
     /// 組み立て経路が ns 区間を通っていないかの物理検査に使う。
     /// ns 辺は生成側（KV 連鎖の leg 再探索・区間連結）から経路に
     /// 入り得るため、検査用に集合として保持する。
-    ns_edges: HashSet<String>,
+    ns_edges: HashMap<String, HashSet<String, FxBuildHasher>, FxBuildHasher>,
     restricted_edges: IndexSet<String>,
+    restricted_edge_set: HashMap<String, HashSet<String, FxBuildHasher>, FxBuildHasher>,
     restricted_pairs: Vec<(String, String)>,
-    transitions_allow: HashMap<String, HashSet<String>>,
-    same_road_pairs: HashSet<String>,
-    cluster_of: HashMap<String, String>,
+    transitions_allow: HashMap<String, HashSet<String, FxBuildHasher>, FxBuildHasher>,
+    same_road_pairs: HashMap<String, HashSet<String, FxBuildHasher>, FxBuildHasher>,
+    cluster_of: HashMap<String, String, FxBuildHasher>,
     /// 双子ノード（隣接集合・km・route・parts が完全一致する次数>=2 の
     /// ノード組。例: BANETSU-04/19、SANRIKU-05/06）の代表元への写像。
     /// leg_fare の候補 dedup 署名に使う（TS graph.ts twinCanonical 同一）。
-    twin_canonical: HashMap<String, String>,
+    twin_canonical: HashMap<String, String, FxBuildHasher>,
     node_ids: Vec<String>,
     idx_of: HashMap<String, usize, FxBuildHasher>,
     adj_flat_to: Vec<u32>,
@@ -60,7 +61,7 @@ pub struct Graph {
     edge_first: HashMap<usize, (usize, AdjEntry), FxBuildHasher>,
     candidate_cache: Mutex<IndexMap<String, Vec<CandidatePath>, FxBuildHasher>>,
     iwakuni_banned: Mutex<Option<HashSet<String>>>,
-    shortest_cache: Mutex<IndexMap<String, Option<(f64, Vec<String>)>, FxBuildHasher>>,
+    shortest_cache: Mutex<HashMap<String, HashMap<String, Option<(f64, Vec<String>)>, FxBuildHasher>, FxBuildHasher>>,
 }
 
 impl Graph {
@@ -74,27 +75,40 @@ impl Graph {
             restricted_edges.insert(k2.clone());
             restricted_pairs.push((k1, k2));
         }
-        let mut transitions_allow: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut restricted_edge_set: HashMap<String, HashSet<String, FxBuildHasher>, FxBuildHasher> =
+            HashMap::default();
+        for k in &restricted_edges {
+            if let Some(sep) = k.find('\0') {
+                restricted_edge_set
+                    .entry(k[..sep].to_string())
+                    .or_default()
+                    .insert(k[sep + 1..].to_string());
+            }
+        }
+        let mut transitions_allow: HashMap<String, HashSet<String, FxBuildHasher>, FxBuildHasher> = HashMap::default();
         for (member, pairs) in &data.transitions {
             transitions_allow.insert(
                 member.clone(),
                 pairs.iter().map(|(a, b)| format!("{a}\0{b}")).collect(),
             );
         }
-        let same_road_pairs: HashSet<String> = data
-            .same_road_pairs
-            .iter()
-            .map(|(a, b)| format!("{a}\0{b}"))
-            .collect();
+        let mut same_road_pairs: HashMap<String, HashSet<String, FxBuildHasher>, FxBuildHasher> =
+            HashMap::default();
+        for (a, b) in &data.same_road_pairs {
+            same_road_pairs
+                .entry(a.clone())
+                .or_default()
+                .insert(b.clone());
+        }
 
-        let mut adj: IndexMap<String, Vec<AdjEntry>> = IndexMap::new();
-        let push = |adj: &mut IndexMap<String, Vec<AdjEntry>>, from: &str, e: AdjEntry| {
+        let mut adj: IndexMap<String, Vec<AdjEntry>, crate::types::FxBuildHasher> = IndexMap::default();
+        let push = |adj: &mut IndexMap<String, Vec<AdjEntry>, crate::types::FxBuildHasher>, from: &str, e: AdjEntry| {
             adj.entry(from.to_string()).or_default().push(e);
         };
-        let mut ns_edges: HashSet<String> = HashSet::new();
+        let mut ns_edges: HashMap<String, HashSet<String, FxBuildHasher>, FxBuildHasher> = HashMap::default();
         for e in &data.edges {
             if e.ns.map(|v| v != 0.0).unwrap_or(false) {
-                ns_edges.insert(format!("{}\0{}", e.a, e.b));
+                ns_edges.entry(e.a.clone()).or_default().insert(e.b.clone());
                 continue;
             }
             push(
@@ -145,7 +159,7 @@ impl Graph {
                 parts.sort();
                 by_sig.entry(parts.join("\n")).or_default().push(n.clone());
             }
-            let mut out = HashMap::new();
+            let mut out: HashMap<String, String, FxBuildHasher> = HashMap::default();
             for group in by_sig.values() {
                 if group.len() < 2 {
                     continue;
@@ -161,8 +175,8 @@ impl Graph {
 
         // 施設クラスタ（'' 0km リンクの連結成分）
         let cluster_of = {
-            let mut parent: HashMap<String, String> = HashMap::new();
-            fn find(parent: &mut HashMap<String, String>, x: &str) -> String {
+            let mut parent: HashMap<String, String, FxBuildHasher> = HashMap::default();
+            fn find(parent: &mut HashMap<String, String, FxBuildHasher>, x: &str) -> String {
                 let mut r = x.to_string();
                 while parent[&r] != r {
                     r = parent[&r].clone();
@@ -191,7 +205,7 @@ impl Graph {
                     }
                 }
             }
-            let mut out = HashMap::new();
+            let mut out: HashMap<String, String, FxBuildHasher> = HashMap::default();
             for n in adj.keys() {
                 let r = find(&mut parent, n);
                 out.insert(n.clone(), r);
@@ -283,6 +297,7 @@ impl Graph {
             node_meta: data.nodes.clone(),
             ns_edges,
             restricted_edges,
+            restricted_edge_set,
             restricted_pairs,
             transitions_allow,
             same_road_pairs,
@@ -302,7 +317,7 @@ impl Graph {
             edge_first,
             candidate_cache: Mutex::new(IndexMap::default()),
             iwakuni_banned: Mutex::new(None),
-            shortest_cache: Mutex::new(IndexMap::default()),
+            shortest_cache: Mutex::new(HashMap::default()),
         }
     }
 
@@ -317,7 +332,7 @@ impl Graph {
     }
 
     pub fn is_ns_edge(&self, u: &str, v: &str) -> bool {
-        self.ns_edges.contains(&format!("{u}\0{v}"))
+        self.ns_edges.get(u).map(|s| s.contains(v)).unwrap_or(false)
     }
 
     /// 組み立て経路の物理検査（チェッカー physical_violations と
@@ -330,7 +345,8 @@ impl Graph {
     /// - restricted_pair: 通行不可の接続ペア（鶴岡JCT等）を両方使う
     ///   （2026-12-27追加。72fで新側物理違反138件が全件これだった）
     pub fn physical_violation(&self, path: &[String]) -> Option<(usize, &'static str)> {
-        let mut seen: HashSet<&str> = HashSet::new();
+        let mut seen: HashSet<&str, FxBuildHasher> =
+            HashSet::with_capacity_and_hasher(path.len(), FxBuildHasher::default());
         if let Some(first) = path.first() {
             seen.insert(first.as_str());
         }
@@ -347,11 +363,13 @@ impl Graph {
         }
         if self.path_uses_restricted_pair(path) {
             // 違反位置は制限ペアの2本目が現れる遷移の終点 index。
-            let mut used: HashSet<String> = HashSet::new();
+            let mut used: Vec<String> = Vec::new();
             for i in 1..path.len() {
-                let k = edge_key(&path[i - 1], &path[i]);
-                if self.restricted_edges.contains(&k) {
-                    used.insert(k);
+                if self.is_restricted_edge(&path[i - 1], &path[i]) {
+                    let k = edge_key(&path[i - 1], &path[i]);
+                    if !used.contains(&k) {
+                        used.push(k);
+                    }
                     if self
                         .restricted_pairs
                         .iter()
@@ -380,15 +398,25 @@ impl Graph {
             .join("\0")
     }
 
+    fn is_restricted_edge(&self, u: &str, v: &str) -> bool {
+        let (lo, hi) = if u < v { (u, v) } else { (v, u) };
+        self.restricted_edge_set
+            .get(lo)
+            .map(|s| s.contains(hi))
+            .unwrap_or(false)
+    }
+
     pub fn path_uses_restricted_pair(&self, path: &[String]) -> bool {
         if self.restricted_pairs.is_empty() {
             return false;
         }
-        let mut used = HashSet::new();
+        let mut used: Vec<String> = Vec::new();
         for w in path.windows(2) {
-            let k = edge_key(&w[0], &w[1]);
-            if self.restricted_edges.contains(&k) {
-                used.insert(k);
+            if self.is_restricted_edge(&w[0], &w[1]) {
+                let k = edge_key(&w[0], &w[1]);
+                if !used.contains(&k) {
+                    used.push(k);
+                }
             }
         }
         self.restricted_pairs
@@ -434,12 +462,14 @@ impl Graph {
             if ra == rb || ra.is_empty() || rb.is_empty() {
                 continue;
             }
-            let pair = if ra < rb {
-                format!("{ra}\0{rb}")
-            } else {
-                format!("{rb}\0{ra}")
-            };
-            if self.same_road_pairs.contains(&pair) {
+            let (lo, hi) = if ra < rb { (&ra, &rb) } else { (&rb, &ra) };
+            let pair = format!("{lo}\0{hi}");
+            if self
+                .same_road_pairs
+                .get(lo.as_str())
+                .map(|s| s.contains(hi.as_str()))
+                .unwrap_or(false)
+            {
                 continue;
             }
             if ra.starts_with("SUPP") || rb.starts_with("SUPP") {
@@ -602,7 +632,12 @@ impl Graph {
             H_CACHE.with(|c| {
                 let mut cache = c.borrow_mut();
                 if cache.len() >= 4096 {
-                    cache.clear();
+                    // 全消去せず半分だけ落とす（答え不変）
+                    let mut n = 0usize;
+                    cache.retain(|_, _| {
+                        n += 1;
+                        n % 2 == 0
+                    });
                 }
                 cache.insert(key, rc.clone());
             });
@@ -1154,7 +1189,11 @@ impl Graph {
         if let Some(key) = cache_key {
             let mut cache = self.candidate_cache.lock().unwrap();
             if cache.len() >= 60000 {
-                cache.clear();
+                let mut n = 0usize;
+                cache.retain(|_, _| {
+                    n += 1;
+                    n % 2 == 0
+                });
             }
             cache.insert(key, result.clone());
         }
@@ -1401,8 +1440,13 @@ impl Graph {
     }
 
     pub fn shortest_path(&self, a: &str, b: &str) -> Option<(f64, Vec<String>)> {
-        let cache_key = format!("{a}\0{b}");
-        if let Some(hit) = self.shortest_cache.lock().unwrap().get(&cache_key) {
+        if let Some(hit) = self
+            .shortest_cache
+            .lock()
+            .unwrap()
+            .get(a)
+            .and_then(|tos| tos.get(b))
+        {
             return hit.clone();
         }
         let (dist, path) = self.dijkstra_path(a, b, &HashSet::new(), &HashSet::new(), None);
@@ -1418,10 +1462,17 @@ impl Graph {
         };
         {
             let mut cache = self.shortest_cache.lock().unwrap();
-            if cache.len() >= 100000 {
-                cache.clear();
+            if cache.len() >= 4096 {
+                let mut n = 0usize;
+                cache.retain(|_, _| {
+                    n += 1;
+                    n % 2 == 0
+                });
             }
-            cache.insert(cache_key, result.clone());
+            cache
+                .entry(a.to_string())
+                .or_default()
+                .insert(b.to_string(), result.clone());
         }
         result
     }
