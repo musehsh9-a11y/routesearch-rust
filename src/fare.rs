@@ -2927,16 +2927,6 @@ fn leg_fare_uncached(
     let mut priced: Vec<(FareSet, CandidatePath, bool)> = Vec::new();
     let mut best: Option<(FareSet, CandidatePath)> = None;
     let mut saw_dir_invalid = false;
-    let gate_dir_ok_path = |path: &[String]| -> bool {
-        endpoint_dir
-            .entry_peer
-            .map(|peer| entry_dir_ok(store, Some(graph), a, path, Some(peer)))
-            .unwrap_or(true)
-            && endpoint_dir
-                .exit_peer
-                .map(|peer| exit_dir_ok(store, Some(graph), b, path, Some(peer)))
-                .unwrap_or(true)
-    };
     let select_best = |priced: &[(FareSet, CandidatePath, bool)]| -> Option<(FareSet, CandidatePath)> {
         let mut old_best: Option<&(FareSet, CandidatePath, bool)> = None;
         for p in priced {
@@ -3011,23 +3001,20 @@ fn leg_fare_uncached(
             if !physical_ok(Some(graph), &cand.1) {
                 continue;
             }
-            // 構造規則A/B: 直接 OD leg の候補は旅程端点に対して
-            // 判定し、違反候補を除外して次善候補を選ぶ。
-            if is_direct_od_leg(endpoint_dir, a, b)
-                && structural_violation(store, Some(graph), a, b, &cand.1, fallback).is_some()
-            {
-                *saw_dir_invalid = true;
-                continue;
-            }
             // FIX69: 端点方向に反する候補は除外し、次の候補を試す。
+            // 鶴岡国道7号方向ゲートも同一判定（dir_ok_path）であり、
+            // ここを通過した国道7号使用候補はゲートも通過する。
             if !dir_ok_path(&cand.1) {
                 *saw_dir_invalid = true;
                 continue;
             }
-            // 鶴岡国道7号方向ゲート: 新規辺を使う候補は端点方向に
-            // 適合する場合のみ採用対象にする（TS同一。方向違反候補が
-            // 最安化して全体が無回答化する副作用を防ぐ）。
-            if path_uses_route7(&cand.1) && !gate_dir_ok_path(&cand.1) {
+            // 構造規則A/B: 直接 OD leg の候補は旅程端点に対して
+            // 判定し、違反候補を除外して次善候補を選ぶ。
+            // dir 判定と分岐処理が同一（saw_dir_invalid を立てて除外）
+            // のため、安い dir 判定を先に行っても結果は不変。
+            if is_direct_od_leg(endpoint_dir, a, b)
+                && structural_violation(store, Some(graph), a, b, &cand.1, fallback).is_some()
+            {
                 *saw_dir_invalid = true;
                 continue;
             }
@@ -3038,8 +3025,8 @@ fn leg_fare_uncached(
             if f.normal.is_none() {
                 continue;
             }
-            let gate_dir_ok = gate_dir_ok_path(&cand.1);
-            priced.push((f, cand.clone(), gate_dir_ok));
+            // gate_dir_ok は dir_ok_path と同一判定で、ここでは通過済み。
+            priced.push((f, cand.clone(), true));
         }
         *best = select_best(priced);
     };
@@ -3133,7 +3120,7 @@ fn leg_fare_uncached(
         };
         if candidates.iter().any(|c| uses_banned(&c.1)) {
             let mut banned: Vec<String> = Vec::new();
-            for key in &iwakuni {
+            for key in iwakuni.iter() {
                 if let Some(sep) = key.find('\0') {
                     let (u, v) = (&key[..sep], &key[sep + 1..]);
                     let ek = if u < v {
@@ -3240,7 +3227,7 @@ fn leg_fare_uncached(
             graph.shortest_path_banned_edges_compliant(a, b, &banned),
             graph.shortest_path(a, b),
         ) {
-            if alt_dist <= 2.0 * shortest_dist + 1e-9 && gate_dir_ok_path(&alt_path) {
+            if alt_dist <= 2.0 * shortest_dist + 1e-9 && dir_ok_path(&alt_path) {
                 let alt_steps = graph.path_steps(&alt_path);
                 let alt_fares = composed_route_fare(store, graph, &alt_path, &alt_steps, vc);
                 if alt_fares.normal.is_some() {
@@ -3366,6 +3353,29 @@ struct Budget {
     max_pops: i64,
 }
 
+/// LegEvaluator キャッシュの compose_run 間共有。
+/// leg 値は (u, v, allow_graph_legs) の決定的関数で、mode・
+/// multi_state・budget 上限には依存しない（trip_from/to・vc・
+/// fallback は compose_across_regions 内で固定。pair_nets_of も
+/// from/to のみで決まる）。よって allow_graph_legs ごとに共有できる。
+/// ただし budget.evals の消費は従来どおり各 run の初回接触時に
+/// 加算し、超過で返した None は共有せず run 内のみに留める
+/// （予算の大きい後段 run が同じ leg を計算できるため）。
+#[derive(Clone)]
+struct SharedLeg {
+    result: Option<CompLeg>,
+    /// 初回計算時に消費した budget.evals（0 or 1）。
+    eval_cost: i64,
+}
+
+#[derive(Default)]
+struct LegCaches {
+    /// allow_graph_legs=false（light）
+    kv: HashMap<String, SharedLeg, crate::types::FxBuildHasher>,
+    /// allow_graph_legs=true（heavy / multi / 予算拡大再試行）
+    graph: HashMap<String, SharedLeg, crate::types::FxBuildHasher>,
+}
+
 fn compose_across_regions(
     store: &Store,
     graph: Option<&Graph>,
@@ -3376,7 +3386,9 @@ fn compose_across_regions(
     fallback: bool,
 ) -> Option<CompResult> {
     let terminal_nets = &store.statics.terminal_nets;
-    let run_mode = |mode: ComposeMode| -> Option<CompResult> {
+    // leg キャッシュは両モード・全段（light/heavy/multi/再試行）で共有する。
+    let mut leg_caches = LegCaches::default();
+    let run_mode = |mode: ComposeMode, leg_caches: &mut LegCaches| -> Option<CompResult> {
         let light = compose_run(
             store,
             graph,
@@ -3393,6 +3405,7 @@ fn compose_across_regions(
             },
             false,
             fallback,
+            leg_caches,
         );
         let light_uses_terminal_net = match &light {
             Some(l) => l
@@ -3417,7 +3430,7 @@ fn compose_across_regions(
             }
         };
         let mut heavy =
-            compose_run(store, graph, from, to, vc, mode, true, &mut heavy_budget, false, fallback);
+            compose_run(store, graph, from, to, vc, mode, true, &mut heavy_budget, false, fallback, leg_caches);
         if light.is_none()
             && heavy.is_none()
             && (heavy_budget.pops > heavy_budget.max_pops
@@ -3439,6 +3452,7 @@ fn compose_across_regions(
                 },
                 false,
                 fallback,
+                leg_caches,
             );
         }
         // 物理検査: 違反候補は採用せず、もう一方/後段に回す。
@@ -3471,7 +3485,7 @@ fn compose_across_regions(
             max_pops: 128,
         };
         let multi =
-            compose_run(store, graph, from, to, vc, mode, true, &mut multi_budget, true, fallback)
+            compose_run(store, graph, from, to, vc, mode, true, &mut multi_budget, true, fallback, leg_caches)
                 .filter(|c| physical_ok(graph, &c.path));
         if multi.is_some() {
             return multi;
@@ -3499,6 +3513,7 @@ fn compose_across_regions(
                 },
                 true,
                 fallback,
+                leg_caches,
             )
             .filter(|c| physical_ok(graph, &c.path));
         }
@@ -3511,8 +3526,8 @@ fn compose_across_regions(
     // （旧クリーン27件中5件、2026-12-27 実測）。中島→黄金型
     // （通常優先だとETC+240円・距離+8.6kmの候補が選ばれた）は
     // 比較基準の入替で解消する。同点は Etc モード側を残す。
-    let etc = run_mode(ComposeMode::Etc);
-    let normal = run_mode(ComposeMode::Normal);
+    let etc = run_mode(ComposeMode::Etc, &mut leg_caches);
+    let normal = run_mode(ComposeMode::Normal, &mut leg_caches);
     match (etc, normal) {
         (Some(e), Some(n)) => {
             if fare_key(&n.fares, n.dist) < fare_key(&e.fares, e.dist) {
@@ -3555,6 +3570,7 @@ fn compose_run(
     budget: &mut Budget,
     multi_state: bool,
     fallback: bool,
+    leg_caches: &mut LegCaches,
 ) -> Option<CompResult> {
     let fixed = store.meta.fixed.as_ref()?;
     if fixed.portals.as_ref().map(|p| p.is_empty()).unwrap_or(true) && fixed.gateways.is_none() {
@@ -3719,7 +3735,14 @@ fn compose_run(
         region_of: &'a IndexMap<String, String, crate::types::FxBuildHasher>,
         pair_nets_of: &'a IndexMap<String, Vec<String>, crate::types::FxBuildHasher>,
         portal_adj: &'a IndexMap<String, Vec<String>, crate::types::FxBuildHasher>,
-        cache: HashMap<String, Option<CompLeg>>,
+        /// run 内キャッシュ（予算超過 None はここだけに置く）。
+        cache: HashMap<String, Option<CompLeg>, crate::types::FxBuildHasher>,
+        /// compose_run 間で共有するキャッシュ（allow_graph_legs 別）。
+        shared: &'a mut HashMap<String, SharedLeg, crate::types::FxBuildHasher>,
+        /// 直近の leg_between_inner が消費した budget.evals。
+        last_eval_cost: i64,
+        /// 直近の計算が予算超過で打ち切られたか（共有してはいけない）。
+        last_budget_blocked: bool,
     }
     impl<'a> LegEvaluator<'a> {
         fn leg_between(&mut self, u: &str, v: &str, budget: &mut Budget) -> Option<CompLeg> {
@@ -3727,6 +3750,20 @@ fn compose_run(
             if let Some(hit) = self.cache.get(&key) {
                 return hit.clone();
             }
+            if let Some(shared) = self.shared.get(&key) {
+                let (result, eval_cost) = (shared.result.clone(), shared.eval_cost);
+                if eval_cost > 0 {
+                    budget.evals += eval_cost;
+                    if budget.evals > budget.max_evals {
+                        self.cache.insert(key, None);
+                        return None;
+                    }
+                }
+                self.cache.insert(key, result.clone());
+                return result;
+            }
+            self.last_eval_cost = 0;
+            self.last_budget_blocked = false;
             let result = self.leg_between_inner(u, v, budget).and_then(|mut leg| {
                 // 最初の leg（u=from）と最後の leg（v=to）は端点方向に
                 // 反したら使わない。Dijkstra が別ポータル・別 leg
@@ -3767,6 +3804,15 @@ fn compose_run(
                 }
                 Some(leg)
             });
+            if !self.last_budget_blocked {
+                self.shared.insert(
+                    key.clone(),
+                    SharedLeg {
+                        result: result.clone(),
+                        eval_cost: self.last_eval_cost,
+                    },
+                );
+            }
             self.cache.insert(key, result.clone());
             result
         }
@@ -3848,8 +3894,10 @@ fn compose_run(
                     let leg = kv_only_leg(store, self.graph, u, v, self.vc)?;
                     return Some(CompLeg::new(std::rc::Rc::new(leg), u, v));
                 }
+                self.last_eval_cost = 1;
                 budget.evals += 1;
                 if budget.evals > budget.max_evals {
+                    self.last_budget_blocked = true;
                     return None;
                 }
                 let leg = leg_fare(
@@ -3942,7 +3990,14 @@ fn compose_run(
         region_of,
         pair_nets_of: &pair_nets_of,
         portal_adj,
-        cache: HashMap::new(),
+        cache: HashMap::default(),
+        shared: if allow_graph_legs {
+            &mut leg_caches.graph
+        } else {
+            &mut leg_caches.kv
+        },
+        last_eval_cost: 0,
+        last_budget_blocked: false,
     };
 
     let leg_cost = |leg: &CompLeg| -> Option<f64> {
@@ -6269,10 +6324,9 @@ fn get_fare_inner(
         );
         stats::add(0, _t.elapsed().as_nanos());
         if let Some(leg) = leg {
-            if let Some(normal) = leg.fares.normal.filter(|_| {
-                physical_ok(graph, &leg.path)
-                    && structural_violation(store, graph, from, to, &leg.path, fallback).is_none()
-            }) {
+            // structural_violation は leg 候補段階で同一 fallback で
+            // 検査済み（直接 OD leg の全返却経路）のため再検査しない。
+            if let Some(normal) = leg.fares.normal.filter(|_| physical_ok(graph, &leg.path)) {
                 return FareResult::Ok(FareBody {
                     source: "computed",
                     distance_km: Some(leg.dist),

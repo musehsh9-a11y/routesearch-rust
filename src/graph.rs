@@ -60,7 +60,9 @@ pub struct Graph {
     entry_count: usize,
     edge_first: HashMap<usize, (usize, AdjEntry), FxBuildHasher>,
     candidate_cache: Mutex<IndexMap<String, Vec<CandidatePath>, FxBuildHasher>>,
-    iwakuni_banned: Mutex<Option<HashSet<String>>>,
+    iwakuni_banned: Mutex<Option<Rc<HashSet<String>>>>,
+    /// node_ids と同順の施設名（path_steps の Rc 確保回避用）。
+    facility_rc: Vec<Rc<str>>,
     shortest_cache: Mutex<HashMap<String, HashMap<String, Option<(f64, Vec<String>)>, FxBuildHasher>, FxBuildHasher>>,
 }
 
@@ -292,6 +294,17 @@ impl Graph {
         static NEXT_GRAPH_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let graph_id = NEXT_GRAPH_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
+        let facility_rc: Vec<Rc<str>> = node_ids
+            .iter()
+            .map(|id| {
+                Rc::from(
+                    data.nodes
+                        .get(id)
+                        .map(|m| m.name.as_str())
+                        .unwrap_or(id.as_str()),
+                )
+            })
+            .collect();
         Graph {
             adj,
             node_meta: data.nodes.clone(),
@@ -317,6 +330,7 @@ impl Graph {
             edge_first,
             candidate_cache: Mutex::new(IndexMap::default()),
             iwakuni_banned: Mutex::new(None),
+            facility_rc,
             shortest_cache: Mutex::new(HashMap::default()),
         }
     }
@@ -1058,12 +1072,13 @@ impl Graph {
             d
         };
         let mut results: Vec<(f64, Vec<usize>)> = vec![(first_dist, first_path.clone())];
-        let mut candidates: Vec<(f64, Vec<usize>)> = Vec::new();
+        let mut candidates: Vec<(f64, Vec<usize>, usize)> = Vec::new();
+        let mut lawler_start = 0usize;
         let mut seen: HashSet<Vec<usize>> = HashSet::new();
         seen.insert(first_path);
         for _ in 0..k.saturating_sub(1) {
             let prev_path = results.last().unwrap().1.clone();
-            for i in 0..prev_path.len().saturating_sub(1) {
+            for i in lawler_start..prev_path.len().saturating_sub(1) {
                 let root = &prev_path[..i + 1];
                 let mut banned_edges: Vec<usize> = base_banned.clone();
                 for (_, rp) in &results {
@@ -1099,7 +1114,7 @@ impl Graph {
                 }
                 seen.insert(total.clone());
                 let cost = path_cost(&total);
-                candidates.push((cost, total));
+                candidates.push((cost, total, i));
             }
             if candidates.is_empty() {
                 break;
@@ -1126,7 +1141,8 @@ impl Graph {
                 }
             }
             let best = candidates.remove(best_idx);
-            results.push(best);
+            lawler_start = best.2;
+            results.push((best.0, best.1));
         }
         results
             .into_iter()
@@ -1393,20 +1409,28 @@ impl Graph {
     }
 
     pub fn path_steps(&self, path: &[String]) -> Vec<Step> {
-        let mut steps = Vec::new();
+        // 施設名は事前構築した Rc<str> の clone（確保なし）で共有する。
+        // 従来は part ごとに facility_name の String 複製＋Rc 確保×2。
+        let mut steps = Vec::with_capacity(path.len());
+        let n = self.node_ids.len();
         for w in path.windows(2) {
-            let (u, v) = (&w[0], &w[1]);
-            let e = match self.edge(u, v) {
-                Some(e) => e,
+            let (ui, vi) = match (self.idx_of.get(&w[0]), self.idx_of.get(&w[1])) {
+                (Some(&ui), Some(&vi)) => (ui, vi),
+                _ => continue,
+            };
+            let e = match self.edge_first.get(&(ui * n + vi)) {
+                Some((_, e)) => e,
                 None => continue,
             };
+            let from_fac = &self.facility_rc[ui];
+            let to_fac = &self.facility_rc[vi];
             for (km, cls, _) in &e.parts {
                 steps.push(Step {
                     km: *km,
                     cls: *cls,
                     route: e.route.clone(),
-                    from_fac: Rc::from(self.facility_name(u).as_str()),
-                    to_fac: Rc::from(self.facility_name(v).as_str()),
+                    from_fac: from_fac.clone(),
+                    to_fac: to_fac.clone(),
                 });
             }
         }
@@ -1511,7 +1535,7 @@ impl Graph {
     }
 
     /// 岩国区間と重なるホップ（有向辺 `u\0v`）の集合（キャッシュ）。
-    pub fn iwakuni_banned_edges(&self) -> HashSet<String> {
+    pub fn iwakuni_banned_edges(&self) -> Rc<HashSet<String>> {
         if let Some(hit) = self.iwakuni_banned.lock().unwrap().as_ref() {
             return hit.clone();
         }
@@ -1524,6 +1548,7 @@ impl Graph {
                 }
             }
         }
+        let banned = Rc::new(banned);
         *self.iwakuni_banned.lock().unwrap() = Some(banned.clone());
         banned
     }
