@@ -60,6 +60,12 @@ pub struct Statics {
     pub net_node_sets: IndexMap<String, HashSet<String>>,
     pub identity_members: HashMap<String, Vec<String>>,
     pub terminal_nets: IndexMap<String, PairNetwork>,
+    /// 方向判定用の路線位置表: (route, ord_group) -> ord 昇順の
+    /// (ord, lat, lon) 列。JCT・都市高速ノードなど路線メタを持たない
+    /// ノードの路線上の位置を座標射影で推定するために使う
+    /// （2026-12-27 方向判定修正。データ生成側のノード×路線位置表が
+    /// 無い範囲のエンジン側補完）。
+    pub route_positions: HashMap<(String, String), Vec<(f64, f64, f64)>>,
     pub id: u64,
 }
 
@@ -192,6 +198,7 @@ fn parse_nodes(v: &Value) -> Vec<NodeMeta> {
                 exit_etc_dir: opt_f(&n["exit_etc_dir"]),
                 ord_group: opt_s(&n["ord_group"]),
                 ord: opt_f(&n["ord"]),
+                access: opt_s(&n["access"]),
                 blocked_to: n["blocked_to"]
                     .as_array()
                     .map(|a| a.iter().map(|x| s(x)).collect())
@@ -584,7 +591,7 @@ pub fn load_store(data_dir: &Path) -> Result<Store, String> {
 
     let graph = graph_data.as_ref().map(|g| Graph::new(g));
 
-    let statics = build_statics(&fixed, graph.as_ref());
+    let statics = build_statics(&fixed, graph.as_ref(), &nodes);
     let route_info = build_route_info(&nodes, &node_by_id, &fixed);
     Ok(Store {
         statics,
@@ -650,7 +657,7 @@ pub fn terminal_pair_nets(
     out
 }
 
-fn build_statics(fixed: &Option<FixedData>, graph: Option<&Graph>) -> Statics {
+fn build_statics(fixed: &Option<FixedData>, graph: Option<&Graph>, nodes: &[NodeMeta]) -> Statics {
     // region_of（fare.ts composeRun/composeKvChain と同一規則・挿入順）
     let mut region_of: IndexMap<String, String> = IndexMap::new();
     if let Some(graph) = graph {
@@ -782,6 +789,21 @@ fn build_statics(fixed: &Option<FixedData>, graph: Option<&Graph>) -> Statics {
         (Some(f), Some(g)) if f.pair_networks.is_some() => terminal_pair_nets(f, g),
         _ => IndexMap::new(),
     };
+    let mut route_positions: HashMap<(String, String), Vec<(f64, f64, f64)>> = HashMap::new();
+    for n in nodes {
+        if n.route.is_empty() {
+            continue;
+        }
+        if let (Some(ord), Some(lat), Some(lon)) = (n.ord, n.lat, n.lon) {
+            route_positions
+                .entry((n.route.clone(), n.ord_group.clone().unwrap_or_default()))
+                .or_default()
+                .push((ord, lat, lon));
+        }
+    }
+    for v in route_positions.values_mut() {
+        v.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    }
     Statics {
         region_of,
         portal_adj,
@@ -789,6 +811,7 @@ fn build_statics(fixed: &Option<FixedData>, graph: Option<&Graph>) -> Statics {
         net_node_sets,
         identity_members,
         terminal_nets,
+        route_positions,
         id: {
             static NEXT_STATICS_ID: std::sync::atomic::AtomicU64 =
                 std::sync::atomic::AtomicU64::new(1);

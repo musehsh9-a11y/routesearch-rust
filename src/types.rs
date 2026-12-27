@@ -172,6 +172,8 @@ pub struct NodeMeta {
     pub exit_etc_dir: Option<f64>,
     pub ord_group: Option<String>,
     pub ord: Option<f64>,
+    /// full / half / etc_only 等（方向判定の折り返し可否に使う）
+    pub access: Option<String>,
     /// FIX68: 方向制限で到達不可の相手 (ノードID or 路線ID)
     pub blocked_to: Vec<String>,
     pub blocked_from: Vec<String>,
