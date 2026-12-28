@@ -1141,7 +1141,12 @@ impl Graph {
                 }
             }
             let best = candidates.remove(best_idx);
-            lawler_start = best.2;
+            // Lawler改良（6844d73）: 次の spur 探索を採用候補の
+            // 分岐位置から始める。フラグ lawler OFF時は古典的
+            // Yen（毎回先頭から）に戻る。
+            if crate::flags::flags().lawler {
+                lawler_start = best.2;
+            }
             results.push((best.0, best.1));
         }
         results

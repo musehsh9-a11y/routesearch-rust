@@ -47,6 +47,14 @@ fn etc_priority() -> bool {
     crate::flags::flags().etc_priority
 }
 
+/// 方向フィルタを候補段階で適用するか。方向判定修正（4ae05b5）
+/// 以降は fallback の有無によらず適用する。フラグ dir_verdict
+/// OFF 時は旧 FIX70 意味論に戻し、fallback=true の再試行でのみ
+/// 適用する（fallback=false では方向フィルタを一切しない）。
+fn dir_filter_active(fallback: bool) -> bool {
+    fallback || crate::flags::flags().dir_verdict
+}
+
 /// 辞書式キー。etc_priority=true: (ETC, 通常, 距離)、
 /// false: (通常, ETC, 距離)。ただし通常優先の旧意味論が
 /// 通常のみだった箇所ではこのキーを使わず通常だけで比べる
@@ -1250,14 +1258,17 @@ fn route_position_uncached(
     // 双子等）は符号が決まらないため証拠にせず、射影等の
     // 次の証拠に落とす（佐原香取→外環三郷西で STN-060 の
     // GAIKAN 位置=端点 ord が禁止側判定を塞いだ実測による）。
-    if let Some(pos) = store.meta.route_positions_exact.get(&(
-        x.to_string(),
-        route.to_string(),
-        group.to_string(),
-    )) {
-        let endpoint_ord = node_meta(store, exclude).and_then(|m| m.ord);
-        if endpoint_ord.map(|o| o != *pos).unwrap_or(true) {
-            return Some((*pos, 0.0));
+    // フラグ route_positions OFF 時は位置表を使わない。
+    if crate::flags::flags().route_positions {
+        if let Some(pos) = store.meta.route_positions_exact.get(&(
+            x.to_string(),
+            route.to_string(),
+            group.to_string(),
+        )) {
+            let endpoint_ord = node_meta(store, exclude).and_then(|m| m.ord);
+            if endpoint_ord.map(|o| o != *pos).unwrap_or(true) {
+                return Some((*pos, 0.0));
+            }
         }
     }
     if xm.route == route && xm.ord_group.as_deref().unwrap_or("") == group {
@@ -1334,11 +1345,13 @@ fn route_position_uncached(
         if l2 == 0.0 {
             continue;
         }
-        if l2.sqrt() < 1.0 {
+        // 射影guardはフラグ structural_guard で切れる（OFF時は
+        // bad0fe7 以前の無条件射影に戻る）。
+        if crate::flags::flags().structural_guard && l2.sqrt() < 1.0 {
             continue;
         }
         let t = ((px - ax) * dx + (py - ay) * dy) / l2;
-        if !(-1.0..=2.0).contains(&t) {
+        if crate::flags::flags().structural_guard && !(-1.0..=2.0).contains(&t) {
             continue;
         }
         let tc = t.clamp(0.0, 1.0);
@@ -1362,6 +1375,10 @@ fn endpoint_is_spur(
     dir: f64,
     entry: bool,
 ) -> bool {
+    // 支線型一般則は方向判定修正（4ae05b5）の一部。
+    if !crate::flags::flags().dir_verdict {
+        return false;
+    }
     use std::cell::RefCell;
     thread_local! {
         static SPUR_CACHE: RefCell<HashMap<u64, (String, Option<u64>, String, bool, u64, bool), FxBuildHasher>> =
@@ -1469,6 +1486,10 @@ fn endpoint_strong_sign(
     neighbor: &str,
     entry: bool,
 ) -> Option<i64> {
+    // 強い証拠は方向判定修正（4ae05b5）で導入。OFF時は使わない。
+    if !crate::flags::flags().dir_verdict {
+        return None;
+    }
     let em = node_meta(store, endpoint)?;
     let eord = em.ord?;
     if em.route.is_empty() {
@@ -1508,6 +1529,34 @@ fn entry_verdict(
         Some(d) => d,
         None => return DirVerdict::Ok,
     };
+    if !crate::flags::flags().dir_verdict {
+        // 旧判定（4ae05b5 以前）: peer符号を最優先し、無ければ
+        // 経路中の最初の同路線符号、どちらも無ければ無条件で可
+        // （fallthrough）。
+        if let Some(peer) = peer {
+            if let Some(sign) = ord_sign_of(store, from_id, peer) {
+                if sign != 0 {
+                    return if sign as f64 == dir {
+                        DirVerdict::Ok
+                    } else {
+                        DirVerdict::Violation
+                    };
+                }
+            }
+        }
+        for id in path.iter().skip(1) {
+            if let Some(sign) = ord_sign_of(store, from_id, id) {
+                if sign != 0 {
+                    return if sign as f64 == dir {
+                        DirVerdict::Ok
+                    } else {
+                        DirVerdict::Violation
+                    };
+                }
+            }
+        }
+        return DirVerdict::Ok;
+    }
     if path.len() < 2 {
         return DirVerdict::Unknown;
     }
@@ -1559,6 +1608,33 @@ fn exit_verdict(
         Some(d) => d,
         None => return DirVerdict::Ok,
     };
+    if !crate::flags::flags().dir_verdict {
+        // 旧判定（entry_verdict の旧判定と対）。
+        if let Some(peer) = peer {
+            if let Some(sign) = ord_sign_of(store, peer, to_id) {
+                if sign != 0 {
+                    return if sign as f64 == dir {
+                        DirVerdict::Ok
+                    } else {
+                        DirVerdict::Violation
+                    };
+                }
+            }
+        }
+        let upto = path.len().saturating_sub(1);
+        for id in path[..upto].iter().rev() {
+            if let Some(sign) = ord_sign_of(store, id, to_id) {
+                if sign != 0 {
+                    return if sign as f64 == dir {
+                        DirVerdict::Ok
+                    } else {
+                        DirVerdict::Violation
+                    };
+                }
+            }
+        }
+        return DirVerdict::Ok;
+    }
     if path.len() < 2 {
         return DirVerdict::Unknown;
     }
@@ -1734,6 +1810,10 @@ fn turnaround_feasible(store: &Store, node: &str, sign_in: i64, sign_out: i64) -
 /// 再進入ができない場合は違反（城南宮北型: 鴨川東で北行到着
 /// から南行出発は出口・入口とも方向が合わない）。
 fn leg_reversal_infeasible(store: &Store, prev: &CompLeg, leg: &CompLeg) -> bool {
+    // leg符号保持＋折り返し不可判定は方向判定修正（4ae05b5）の一部。
+    if !crate::flags::flags().dir_verdict {
+        return false;
+    }
     if prev.to != leg.from {
         return false;
     }
@@ -1775,6 +1855,11 @@ fn path_direction_violation(
     }
     if exit_verdict(store, graph, to_id, path, Some(from_id)) == DirVerdict::Violation {
         return Some((path.len() - 1, "exit"));
+    }
+    if !crate::flags::flags().dir_verdict {
+        // 旧判定では端点判定のみ（折り返し・跳躍展開検査は
+        // 4ae05b5 で導入）。構造規則は別フラグで判定する。
+        return structural_violation(store, graph, from_id, to_id, path, apply_revisit_rule);
     }
     // 同一路線連続3ノードの折り返し
     for i in 1..path.len() - 1 {
@@ -1885,6 +1970,10 @@ fn structural_violation(
     path: &[String],
     apply_revisit_rule: bool,
 ) -> Option<(usize, &'static str)> {
+    // 構造規則A/Bはフラグ structural_guard（bad0fe7）で切れる。
+    if !crate::flags::flags().structural_guard {
+        return None;
+    }
     if path.len() < 2 {
         return None;
     }
@@ -2447,6 +2536,10 @@ fn expansion_shortest_path(
 /// 72e で banned 再試行候補が物理違反3,169件を量産した是正）。
 /// graph が無い場合は ns 判定ができないため再訪/Uターンのみ見る。
 fn physical_ok(graph: Option<&Graph>, path: &[String]) -> bool {
+    // 全段物理検査はフラグ physical_check（f0f863b/86fd497）で切れる。
+    if !crate::flags::flags().physical_check {
+        return true;
+    }
     match graph {
         Some(g) => g.physical_violation(path).is_none(),
         None => {
@@ -2527,15 +2620,18 @@ fn compliant_shortest_leg(
     };
     // 方向判定修正: fallback の有無によらず、方向違反の leg は
     // 候補から外して次善探索に回す（違反候補を返して事後判定で
-    // 全体を無回答化しない）。
-    if let Some(peer) = endpoint_dir.entry_peer {
-        if !entry_dir_ok(store, Some(graph), a, &path, Some(peer)) {
-            return None;
+    // 全体を無回答化しない）。dir_verdict OFF時は旧意味論で
+    // fallback=true のときのみ。
+    if dir_filter_active(fallback) {
+        if let Some(peer) = endpoint_dir.entry_peer {
+            if !entry_dir_ok(store, Some(graph), a, &path, Some(peer)) {
+                return None;
+            }
         }
-    }
-    if let Some(peer) = endpoint_dir.exit_peer {
-        if !exit_dir_ok(store, Some(graph), b, &path, Some(peer)) {
-            return None;
+        if let Some(peer) = endpoint_dir.exit_peer {
+            if !exit_dir_ok(store, Some(graph), b, &path, Some(peer)) {
+                return None;
+            }
         }
     }
     if graph.path_uses_restricted_pair(&path) {
@@ -2813,8 +2909,11 @@ fn leg_fare_uncached(
     endpoint_dir: EndpointDir,
 ) -> Option<LegResult> {
     // 方向判定修正: fallback の有無によらず方向違反候補を除外し、
-    // 次の候補を試す。
-    let dir_ok_path = |path: &[String]| -> bool {
+    // 次の候補を試す。dir_verdict OFF時は旧 FIX70 意味論で
+    // fallback=false では方向フィルタを一切しない。ただし鶴岡
+    // 国道7号方向ゲート（gate_dir_ok_path）は旧意味論でも常時
+    // 適用されていたため分けて保持する。
+    let gate_dir_ok_path = |path: &[String]| -> bool {
         endpoint_dir
             .entry_peer
             .map(|peer| entry_dir_ok(store, graph, a, path, Some(peer)))
@@ -2823,6 +2922,9 @@ fn leg_fare_uncached(
                 .exit_peer
                 .map(|peer| exit_dir_ok(store, graph, b, path, Some(peer)))
                 .unwrap_or(true)
+    };
+    let dir_ok_path = |path: &[String]| -> bool {
+        !dir_filter_active(fallback) || gate_dir_ok_path(path)
     };
     if a == b {
         return Some(LegResult {
@@ -3073,9 +3175,11 @@ fn leg_fare_uncached(
                 continue;
             }
             // FIX69: 端点方向に反する候補は除外し、次の候補を試す。
-            // 鶴岡国道7号方向ゲートも同一判定（dir_ok_path）であり、
-            // ここを通過した国道7号使用候補はゲートも通過する。
-            if !dir_ok_path(&cand.1) {
+            // 鶴岡国道7号方向ゲートは dir_verdict OFF・fallback=false
+            // でも常時適用する（旧意味論）。
+            if !dir_ok_path(&cand.1)
+                || (path_uses_route7(&cand.1) && !gate_dir_ok_path(&cand.1))
+            {
                 *saw_dir_invalid = true;
                 continue;
             }
@@ -3096,8 +3200,10 @@ fn leg_fare_uncached(
             if f.normal.is_none() {
                 continue;
             }
-            // gate_dir_ok は dir_ok_path と同一判定で、ここでは通過済み。
-            priced.push((f, cand.clone(), true));
+            // gate_dir_ok は P3採用ゲートの方向条件。dir_verdict ON
+            // 時は dir_ok_path 通過済みで常に true、OFF・
+            // fallback=false 時はゲート判定そのもの（旧意味論）。
+            priced.push((f, cand.clone(), gate_dir_ok_path(&cand.1)));
         }
         *best = select_best(priced);
     };
@@ -3105,7 +3211,8 @@ fn leg_fare_uncached(
     // 方向判定修正: 方向違反で候補が枯渇した場合は fallback の
     // 有無によらず候補枠拡大・禁止辺最短路で次善を探す
     // （失敗時に限るため既存回答には影響しない）。
-    if best.is_none() && saw_dir_invalid {
+    // dir_verdict OFF時は旧意味論で fallback=true のときのみ。
+    if best.is_none() && saw_dir_invalid && dir_filter_active(fallback) {
         // FIX69: 方向可の候補が通常枠に入っていない場合は、失敗時に
         // 限り候補枠を広げて代替経路を探す。
         let seen: HashSet<String> = candidates.iter().map(|c| c.1.join("\0")).collect();
@@ -3298,7 +3405,7 @@ fn leg_fare_uncached(
             graph.shortest_path_banned_edges_compliant(a, b, &banned),
             graph.shortest_path(a, b),
         ) {
-            if alt_dist <= 2.0 * shortest_dist + 1e-9 && dir_ok_path(&alt_path) {
+            if alt_dist <= 2.0 * shortest_dist + 1e-9 && gate_dir_ok_path(&alt_path) {
                 let alt_steps = graph.path_steps(&alt_path);
                 let alt_fares = composed_route_fare(store, graph, &alt_path, &alt_steps, vc);
                 if alt_fares.normal.is_some() {
@@ -3866,7 +3973,8 @@ fn compose_run(
                     p.extend(leg.leg.path.iter().cloned());
                     p
                 };
-                if u == self.trip_from
+                if dir_filter_active(self.fallback)
+                    && u == self.trip_from
                     && !entry_dir_ok(
                         self.store,
                         self.graph,
@@ -3877,7 +3985,8 @@ fn compose_run(
                 {
                     return None;
                 }
-                if v == self.trip_to
+                if dir_filter_active(self.fallback)
+                    && v == self.trip_to
                     && !exit_dir_ok(
                         self.store,
                         self.graph,
@@ -4325,7 +4434,10 @@ fn compose_run(
                 if v == to {
                     let mut full = u.rec.path.clone();
                     full.extend_from_slice(&tail);
-                    if path_direction_violation(store, graph, from, to, &full, fallback).is_some() {
+                    if dir_filter_active(fallback)
+                        && path_direction_violation(store, graph, from, to, &full, fallback)
+                            .is_some()
+                    {
                         continue;
                     }
                 }
@@ -4476,7 +4588,10 @@ fn compose_run(
                 }
             }
             // 最終 leg では経路全体の方向違反で判定する（次善探索）。
-            if v == to && path_direction_violation(store, graph, from, to, &path, fallback).is_some() {
+            if v == to
+                && dir_filter_active(fallback)
+                && path_direction_violation(store, graph, from, to, &path, fallback).is_some()
+            {
                 continue;
             }
             let mut legs = rec.legs.clone();
@@ -4921,7 +5036,9 @@ fn kv_explore(
     let effective_node = |x: &str, net: &str| -> Option<String> {
         store.statics.effective_node(x, net)
     };
-    let _ = fallback;
+    // dir_verdict OFF時は旧 FIX70 意味論で fallback=false では
+    // 最初/最後の一歩判定をしない。
+    let step_filter_active = dir_filter_active(fallback);
 
     const MAX_POPS: i64 = 8000;
     const MAX_RELAX: i64 = 1_500_000;
@@ -5077,7 +5194,7 @@ fn kv_explore(
             }
             // 最初の一歩（入口方向）と最後の一歩（出口方向）が
             // 端点方向に反する遷移は使わない。
-            if u == from {
+            if step_filter_active && u == from {
                 let step_path = [from.to_string(), v.to_string()];
                 if entry_verdict(store, graph, from, &step_path, entry_peer)
                     == DirVerdict::Violation
@@ -5086,7 +5203,7 @@ fn kv_explore(
                 }
             }
             if let Some(to) = trip_to {
-                if v == to {
+                if step_filter_active && v == to {
                     let step_path = [u.clone(), to.to_string()];
                     if exit_verdict(store, graph, to, &step_path, Some(from))
                         == DirVerdict::Violation
@@ -5535,7 +5652,14 @@ fn kv_price_path(
     // kind:u>v）で、正しい経路まで消さないため。救済候補も
     // この検査を通らなければ採用しない。
     if let Some(g) = graph {
-        if let Some((pos, _kind)) = g.physical_violation(&path) {
+        // 物理検査はフラグ physical_check で切れる。違反時は
+        // その leg の開始遷移を禁止して再試行させるため、
+        // physical_ok ではなく違反位置が要る。
+        if let Some((pos, _kind)) = if crate::flags::flags().physical_check {
+            g.physical_violation(&path)
+        } else {
+            None
+        } {
             let leg_idx = path_leg.get(pos).copied().unwrap_or(0);
             let start = leg_starts.get(leg_idx).copied().unwrap_or(0);
             if start + 1 < nodes_path.len() {
@@ -5576,13 +5700,14 @@ fn kv_price_path(
             return (None, ban_for_leg(i));
         }
     }
-    if let Some((pos, _kind)) =
-        path_direction_violation(store, graph, from, to, &path, apply_revisit_rule)
-    {
-        let leg_idx = path_leg.get(pos).copied().unwrap_or(0);
-        return (None, ban_for_leg(leg_idx));
+    if dir_filter_active(fallback) {
+        if let Some((pos, _kind)) =
+            path_direction_violation(store, graph, from, to, &path, apply_revisit_rule)
+        {
+            let leg_idx = path_leg.get(pos).copied().unwrap_or(0);
+            return (None, ban_for_leg(leg_idx));
+        }
     }
-    let _ = fallback;
     (
         Some(CompResult {
             fares: FareSet {
@@ -5986,7 +6111,9 @@ fn get_fare_inner(
             // 代替経路（次善探索）を試す。方向判定修正:
             // fallback の有無によらず経路全体の方向違反で判定。
             let passed_ids: Vec<String> = passed.iter().map(|(id, _)| id.clone()).collect();
-            if path_direction_violation(store, graph, from, to, &passed_ids, fallback).is_none()
+            if (!dir_filter_active(fallback)
+                || path_direction_violation(store, graph, from, to, &passed_ids, fallback)
+                    .is_none())
                 && physical_ok(graph, &passed_ids)
             {
                 return FareResult::Ok(FareBody {
@@ -6084,8 +6211,16 @@ fn get_fare_inner(
                         // 方向違反なら返さず代替経路を試す。
                         let passed_ids: Vec<String> =
                             passed.iter().map(|(id, _)| id.clone()).collect();
-                        if path_direction_violation(store, graph, from, to, &passed_ids, fallback)
-                            .is_none()
+                        if (!dir_filter_active(fallback)
+                            || path_direction_violation(
+                                store,
+                                graph,
+                                from,
+                                to,
+                                &passed_ids,
+                                fallback,
+                            )
+                            .is_none())
                             && physical_ok(graph, &passed_ids)
                         {
                             return FareResult::Ok(FareBody {
@@ -6205,7 +6340,10 @@ fn get_fare_inner(
                                 let mut ids: Vec<String> = vec![from.to_string()];
                                 ids.extend(leg.path.iter().cloned());
                                 ids.push(to.to_string());
-                                if path_direction_violation(store, graph, from, to, &ids, fallback)
+                                if dir_filter_active(fallback)
+                                    && path_direction_violation(
+                                        store, graph, from, to, &ids, fallback,
+                                    )
                                     .is_some()
                                 {
                                     continue;
@@ -6543,9 +6681,11 @@ fn get_fare_checked(store: &Store, graph: Option<&Graph>, from: &str, to: &str, 
             // 正当16・旧クリーン27の実測に基づく）。方向制限の
             // 無い no_route 全件には広げない（計算量と大回り
             // 回答化の回避）。救済ゲートは従来どおり維持する。
-            let direction_related = reason.starts_with("entry_direction_not_allowed")
+            // dir_verdict OFF時は旧意味論で allowlist のみ再試行する。
+            let direction_related = crate::flags::flags().dir_verdict
+                && (reason.starts_with("entry_direction_not_allowed")
                 || reason.starts_with("exit_direction_not_allowed")
-                || endpoint_direction_restricted(store, graph, from, to);
+                || endpoint_direction_restricted(store, graph, from, to));
             if retryable && (allowlisted || direction_related) {
                 get_fare_checked_attempt(store, graph, from, to, vc, true, false)
             } else {
