@@ -6057,6 +6057,9 @@ fn get_fare_inner(
     }
 
     if rescue_only {
+        if !crate::flags::flags().final_rescue {
+            return FareResult::Err("no_route_in_graph".to_string());
+        }
         let comp = compose_kv_chain(store, graph, from, to, vc, fallback, true, true);
         if let Some(comp) = comp {
             if comp.fares.normal.is_some() || comp.fares.etc.is_some() {
@@ -6507,13 +6510,12 @@ fn get_fare_inner(
             None
         }
     };
-    let try_kv_chain = || -> Option<FareBody> {
+    // allow_retry=false が通常探索（kv初期チェーン）、true が
+    // banned再試行（救済）。救済は通常探索が全て無回答のときに
+    // だけ呼ぶ（下記）。通常探索の回答を救済結果で置換しない。
+    let try_kv_chain = |allow_retry: bool| -> Option<FareBody> {
         let _t = std::time::Instant::now();
-        // banned 再試行候補は暫定とし、後段 composition(true) と
-        // 比較してから採用する（下記 pick_kv_or_comp）。
-        // 再試行を止めると通常料金が上がる旧クリーン値上げ25件・
-        // null化2件が出た（72f全OD、ablationで再試行停止が原因と確定）。
-        let comp = compose_kv_chain(store, graph, from, to, vc, fallback, true, false);
+        let comp = compose_kv_chain(store, graph, from, to, vc, fallback, allow_retry, false);
         stats::add(2, _t.elapsed().as_nanos());
         let comp = comp?;
         if (comp.fares.normal.is_some() || comp.fares.etc.is_some())
@@ -6525,11 +6527,15 @@ fn get_fare_inner(
         }
     };
 
-    // kv 候補と composition(true) の比較。再試行候補が後段の良い
-    // 候補を比較なしに押しのけた72eの劣化と、再試行停止で通常料金が
-    // 上がった72fの旧クリーン値上げの両方を避けるため比較自体は
-    // 維持する。基準は ETC優先時（ETC→通常→距離）、通常優先時
-    // （旧意味論）は通常→ETC（距離なし）。同点は kv 側を残す。
+    // 通常探索同士（kv初期チェーンと composition(true)）の比較。
+    // 基準は ETC優先時（ETC→通常→距離）、通常優先時（旧意味論）
+    // は通常→ETC（距離なし）。同点は kv 側を残す。
+    // banned再試行（救済）はこの比較には参加しない: 救済候補が
+    // composition(true) の既存回答を押しのける形（86fd497 の
+    // 比較採用）は、救済の効果を無回答ODに限定して差分を裁定
+    // できるよう廃止した。代償として、再試行候補の方が安かった
+    // OD（72f ablation で旧クリーン値上げ25件・null化2件と
+    // 計測された型）は composition(true) の回答に戻る。
     let pick_kv_or_comp = |kv: Option<FareBody>, comp: Option<FareBody>| -> Option<FareBody> {
         match (kv, comp) {
             (Some(k), Some(c)) => {
@@ -6598,16 +6604,27 @@ fn get_fare_inner(
         if let Some(body) = try_composition(false) {
             return FareResult::Ok(body);
         }
-        if let Some(body) = pick_kv_or_comp(try_kv_chain(), try_composition(true)) {
+        if let Some(body) = pick_kv_or_comp(try_kv_chain(false), try_composition(true)) {
             return FareResult::Ok(body);
+        }
+        // 救済（banned再試行）は通常探索が全て無回答のときだけ。
+        if crate::flags::flags().final_rescue {
+            if let Some(body) = try_kv_chain(true) {
+                return FareResult::Ok(body);
+            }
         }
         return FareResult::Err("no_route_in_graph".to_string());
     }
     if let Some(body) = try_composition(false) {
         return FareResult::Ok(body);
     }
-    if let Some(body) = pick_kv_or_comp(try_kv_chain(), try_composition(true)) {
+    if let Some(body) = pick_kv_or_comp(try_kv_chain(false), try_composition(true)) {
         return FareResult::Ok(body);
+    }
+    if crate::flags::flags().final_rescue {
+        if let Some(body) = try_kv_chain(true) {
+            return FareResult::Ok(body);
+        }
     }
     FareResult::Err("no_data".to_string())
 }
@@ -6716,7 +6733,11 @@ fn get_fare_checked(store: &Store, graph: Option<&Graph>, from: &str, to: &str, 
             &base,
             FareResult::Err(reason) if reason == "no_route_in_graph" || reason == "no_data"
         );
-    if depth == 0 && base_retryable && rescue_in_scope {
+    if depth == 0
+        && base_retryable
+        && rescue_in_scope
+        && crate::flags::flags().final_rescue
+    {
         if let FareResult::Err(_) = base {
             let (rescue, _) =
                 get_fare_checked_attempt(store, graph, from, to, vc, false, true);
