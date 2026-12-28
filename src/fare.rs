@@ -1092,11 +1092,6 @@ fn entry_peer_decision(
         Some(d) => d,
         None => return Some(true),
     };
-    // 終端・支線型では ord 符号が車線方向を表さないため peer
-    // 符号で確定させない（門司港型）。
-    if endpoint_is_spur(store, graph, from_id, dir, true) {
-        return None;
-    }
     if let Some(peer) = peer {
         if let Some(sign) = ord_sign_of(store, from_id, peer) {
             if sign != 0 {
@@ -1119,9 +1114,6 @@ fn exit_peer_decision(
         Some(d) => d,
         None => return Some(true),
     };
-    if endpoint_is_spur(store, graph, to_id, dir, false) {
-        return None;
-    }
     if let Some(peer) = peer {
         if let Some(sign) = ord_sign_of(store, peer, to_id) {
             if sign != 0 {
@@ -1147,7 +1139,12 @@ fn exit_peer_decision(
 /// 最終採用で Unknown を落とすと正当な回答を大量に落とすため
 /// （サンプル実測: 正当16件・旧クリーン27件に Unknown が残る）、
 /// Unknown は採用するが、Violation は候補段階で除外して次善を
-/// 探索する。未確認を減らすにはデータ生成側のノード×路線
+/// 探索する。
+/// 2026-12-29: endpoint_is_spur（同路線隣接が全て禁止側なら
+/// 方向証拠を全層抑制する支線型一般則）は廃止した。正当な
+/// ハーフIC（みえ朝日・相模湖東・喬木等）を誤判定して禁止方向
+/// 回答を通していたため。免除が要る場合は推論でなくデータ側の
+/// 明示（ord・blocked・辺チェーン化等）でのみ扱う。未確認を減らすにはデータ生成側のノード×路線
 /// 位置表が要る（エンジン側補完は上記1の範囲）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum DirVerdict {
@@ -1364,116 +1361,6 @@ fn route_position_uncached(
     best.map(|(d, pos)| (pos, d))
 }
 
-/// 終端・支線型の端点か。同路線グラフ隣接が全て許可方向と逆の
-/// 符号しかない場合、ord 符号は車線方向を表さない
-/// （門司港 ord3・下関 ord2・exit_dir-1、みえ朝日等19件を
-/// 全数確認済み）。この場合は隣接 ord 符号で判定しない。
-fn endpoint_is_spur(
-    store: &Store,
-    graph: Option<&Graph>,
-    endpoint: &str,
-    dir: f64,
-    entry: bool,
-) -> bool {
-    // 支線型一般則は方向判定修正（4ae05b5）の一部。
-    if !crate::flags::flags().dir_verdict {
-        return false;
-    }
-    use std::cell::RefCell;
-    thread_local! {
-        static SPUR_CACHE: RefCell<HashMap<u64, (String, Option<u64>, String, bool, u64, bool), FxBuildHasher>> =
-            RefCell::new(HashMap::default());
-    }
-    let gid = graph.map(|g| g.graph_id());
-    let h = hash_str_parts(
-        &[&store.meta.data_version, endpoint],
-        gid.unwrap_or(u64::MAX) ^ dir.to_bits() ^ (entry as u64),
-    );
-    if let Some(hit) = SPUR_CACHE.with(|c| {
-        c.borrow().get(&h).and_then(|e| {
-            if e.0 == store.meta.data_version
-                && e.1 == gid
-                && e.2 == endpoint
-                && e.3 == entry
-                && e.4 == dir.to_bits()
-            {
-                Some(e.5)
-            } else {
-                None
-            }
-        })
-    }) {
-        return hit;
-    }
-    let result = endpoint_is_spur_uncached(store, graph, endpoint, dir, entry);
-    SPUR_CACHE.with(|c| {
-        let mut cache = c.borrow_mut();
-        if cache.len() >= 100_000 {
-            cache.clear();
-        }
-        cache.insert(
-            h,
-            (
-                store.meta.data_version.clone(),
-                gid,
-                endpoint.to_string(),
-                entry,
-                dir.to_bits(),
-                result,
-            ),
-        );
-    });
-    result
-}
-
-fn endpoint_is_spur_uncached(
-    store: &Store,
-    graph: Option<&Graph>,
-    endpoint: &str,
-    dir: f64,
-    entry: bool,
-) -> bool {
-    let (em, g) = match (node_meta(store, endpoint), graph) {
-        (Some(m), Some(g)) => (m, g),
-        _ => return false,
-    };
-    let eord = match em.ord {
-        Some(o) => o,
-        None => return false,
-    };
-    let entries = match g.adj.get(endpoint) {
-        Some(e) => e,
-        None => return false,
-    };
-    let mut saw = false;
-    for e in entries {
-        if e.route.as_ref() != em.route {
-            continue;
-        }
-        if let Some(tm) = node_meta(store, &e.to) {
-            if tm.route == em.route
-                && tm.ord_group.as_deref().unwrap_or("")
-                    == em.ord_group.as_deref().unwrap_or("")
-            {
-                if let Some(tord) = tm.ord {
-                    let s = if entry {
-                        sign_i64(tord - eord)
-                    } else {
-                        sign_i64(eord - tord)
-                    };
-                    if s != 0 {
-                        saw = true;
-                        if s as f64 == dir {
-                            return false;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    saw
-}
-
 /// 最初/最後の hop に対する強い証拠の符号。射影距離が6kmを
 /// 超える場合は符号を確定しない（遠方跳躍先の射影は路線の
 /// 出口ジャンクションを表さない。サンプル実測で正当経路の
@@ -1495,21 +1382,10 @@ fn endpoint_strong_sign(
     if em.route.is_empty() {
         return None;
     }
-    let dir = if entry { em.entry_dir } else { em.exit_dir };
     let group = em.ord_group.as_deref().unwrap_or("");
     let (pos, proj_dist) = route_position(store, graph, neighbor, &em.route, group, endpoint)?;
     if proj_dist > 6.0 {
         return None;
-    }
-    // 終端・支線型では同路線隣接の ord 符号は車線方向を表さない
-    // （門司港←下関）。射影・ポータル等、ord 以外の位置証拠は使う。
-    if let Some(d) = dir {
-        if proj_dist == 0.0
-            && node_meta(store, neighbor).map(|m| m.route.as_str()) == Some(em.route.as_str())
-            && endpoint_is_spur(store, graph, endpoint, d, entry)
-        {
-            return None;
-        }
     }
     let diff = if entry { pos - eord } else { eord - pos };
     if diff.abs() < 0.05 {
@@ -1566,11 +1442,6 @@ fn entry_verdict(
         } else {
             DirVerdict::Violation
         };
-    }
-    // 終端・支線型では peer 符号・弱い証拠（ord 符号）で判定
-    // しない。強い証拠が無ければ Unknown。
-    if endpoint_is_spur(store, graph, from_id, dir, true) {
-        return DirVerdict::Unknown;
     }
     if let Some(peer) = peer {
         if let Some(sign) = ord_sign_of(store, from_id, peer) {
@@ -1645,9 +1516,6 @@ fn exit_verdict(
         } else {
             DirVerdict::Violation
         };
-    }
-    if endpoint_is_spur(store, graph, to_id, dir, false) {
-        return DirVerdict::Unknown;
     }
     if let Some(peer) = peer {
         if let Some(sign) = ord_sign_of(store, peer, to_id) {
@@ -2727,8 +2595,8 @@ fn leg_fare(
         // 変種グラフ（合成候補の岩国上限）との混線防止。
         // peer は判定区分でキー化する。leg 計算が peer に依存するのは
         // entry/exit_verdict の peer 符号（entry/exit_peer_decision の
-        // 3区分で決まる。a/b がキーに含まれるため entry_dir の有無・
-        // spur かどうかは固定され、区分の合流は起きない）、
+        // 3区分で決まる。a/b がキーに含まれるため
+        // entry_dir の有無は固定され、区分の合流は起きない）、
         // peer の有無、直接 OD leg かどうかだけである。
         // peer 無しは区分3として分ける。
         static LEG_CACHE: RefCell<HashMap<u64, ((Option<u64>, String, String, u8, bool, bool, bool, u8, u8, bool, bool), Option<std::rc::Rc<LegResult>>), crate::types::FxBuildHasher>> =
@@ -7185,7 +7053,7 @@ fn route7_synth_candidate(
 /// （get_fare_checked_attempt の事後判定と同一規則）。
 fn route7_synth_endpoint_check(
     store: &Store,
-    graph: Option<&Graph>,
+    _graph: Option<&Graph>,
     from: &str,
     to: &str,
     mut body: FareBody,
@@ -7222,16 +7090,7 @@ fn route7_synth_endpoint_check(
     if entry_sign.is_none() || exit_sign.is_none() {
         let passed: Vec<Option<&NodeMeta>> =
             body.passed.iter().map(|(id, _)| meta_of(id)).collect();
-        // 終端・支線型では弱い証拠（ord 符号）で補完しない。
-        let entry_spur = from_meta
-            .and_then(|m| m.entry_dir)
-            .map(|dir| endpoint_is_spur(store, graph, from, dir, true))
-            .unwrap_or(false);
-        let exit_spur = to_meta
-            .and_then(|m| m.exit_dir)
-            .map(|dir| endpoint_is_spur(store, graph, to, dir, false))
-            .unwrap_or(false);
-        if entry_sign.is_none() && !entry_spur {
+        if entry_sign.is_none() {
             for n in passed.iter().skip(1) {
                 if let Some(sign) = ord_sign(from_meta, *n) {
                     if sign != 0 {
@@ -7241,7 +7100,7 @@ fn route7_synth_endpoint_check(
                 }
             }
         }
-        if exit_sign.is_none() && !exit_spur {
+        if exit_sign.is_none() {
             let upto = passed.len().saturating_sub(1);
             for n in passed[..upto].iter().rev() {
                 if let Some(sign) = ord_sign(*n, to_meta) {
@@ -7339,20 +7198,6 @@ fn get_fare_checked_attempt(
     }
     let mut entry_sign = ord_sign(from_meta, to_meta);
     let mut exit_sign = entry_sign;
-    // 終端・支線型端点では peer ord 符号で事前に遮断しない
-    // （門司港 ord3・下関 ord2・exit_dir-1 のように ord 順序が
-    // 物理順と一致しない型。同種19件を全数確認済み）。
-    if let Some(dir) = from_meta.and_then(|m| m.entry_dir) {
-        if endpoint_is_spur(store, graph, from, dir, true) {
-            entry_sign = None;
-        }
-    }
-    if let Some(dir) = to_meta.and_then(|m| m.exit_dir) {
-        if endpoint_is_spur(store, graph, to, dir, false) {
-            exit_sign = None;
-        }
-    }
-
     if from_meta.map(|m| m.entry.as_deref()) == Some(Some("no")) {
         return (FareResult::Err(format!("entry_not_allowed: {from}")), false);
     }
@@ -7455,15 +7300,7 @@ fn get_fare_checked_attempt(
     if entry_sign.is_none() || exit_sign.is_none() {
         let passed: Vec<Option<&NodeMeta>> =
             body.passed.iter().map(|(id, _)| meta_of(id)).collect();
-        let entry_spur = from_meta
-            .and_then(|m| m.entry_dir)
-            .map(|dir| endpoint_is_spur(store, graph, from, dir, true))
-            .unwrap_or(false);
-        let exit_spur = to_meta
-            .and_then(|m| m.exit_dir)
-            .map(|dir| endpoint_is_spur(store, graph, to, dir, false))
-            .unwrap_or(false);
-        if entry_sign.is_none() && !entry_spur {
+        if entry_sign.is_none() {
             for n in passed.iter().skip(1) {
                 if let Some(sign) = ord_sign(from_meta, *n) {
                     if sign != 0 {
@@ -7473,7 +7310,7 @@ fn get_fare_checked_attempt(
                 }
             }
         }
-        if exit_sign.is_none() && !exit_spur {
+        if exit_sign.is_none() {
             let upto = passed.len().saturating_sub(1);
             for n in passed[..upto].iter().rev() {
                 if let Some(sign) = ord_sign(*n, to_meta) {
