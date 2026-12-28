@@ -5,9 +5,13 @@
 //   rsfare verify-vectors --data-dir <dir> --vectors <jsonl>
 //   rsfare bench-origin --data-dir <dir> --origin <id>
 //   rsfare fare --data-dir <dir> <from> <to> <class>
+//   rsfare fare-batch --data-dir <dir> --input <jsonl> [--out <jsonl>] [--parallel N]
+// 全コマンド共通: --flags name=on,other=off（環境変数
+// RSFARE_FLAG_<NAME> でも指定可。フラグ一覧は src/flags.rs）
 mod data;
 mod engine;
 mod fare;
+mod flags;
 mod fixed;
 mod graph;
 mod route_names;
@@ -143,6 +147,10 @@ fn is_complete(out_dir: &Path, row: Option<&serde_json::Value>, data_version: &s
     }
     // エンジン版が違う（版記録の無い旧 manifest 含む）結果は再利用しない
     if row.get("engineVersion").and_then(|v| v.as_str()) != Some(ENGINE_VERSION) {
+        return false;
+    }
+    // フラグが違う結果も再利用しない（ablation の混線防止）
+    if row.get("flags").and_then(|v| v.as_str()) != Some(flags::flags().summary().as_str()) {
         return false;
     }
     let file = row
@@ -433,6 +441,7 @@ fn cmd_precompute(opts: &HashMap<String, String>) -> i32 {
                     "elapsedMs": elapsed_ms,
                     "dataVersion": data_version,
                     "engineVersion": ENGINE_VERSION,
+                    "flags": flags::flags().summary(),
                     "finishedAt": chrono_now_iso(),
                 });
                 writeln!(manifest_file, "{row}").map_err(|e| format!("manifest write: {e}"))?;
@@ -796,6 +805,168 @@ fn cmd_bench_origin(opts: &HashMap<String, String>) -> i32 {
     }
 }
 
+fn fare_result_json(result: &FareResult) -> serde_json::Value {
+    match result {
+        FareResult::Ok(body) => serde_json::json!({
+            "ok": true,
+            "source": body.source,
+            "fares": {
+                "normal": body.fares.normal,
+                "etc": body.fares.etc,
+                "midnight": body.fares.midnight,
+                "holiday": body.fares.holiday,
+            },
+            "distance_km": body.distance_km,
+            "passed": body.passed.iter().map(|(id, _)| id).collect::<Vec<_>>(),
+            "breakdown": body.breakdown.iter().map(|r| serde_json::json!({
+                "route_id": r.route_id, "route_name": r.route_name,
+                "company_id": r.company_id, "km": r.km, "fare_share": r.fare_share,
+            })).collect::<Vec<_>>(),
+        }),
+        FareResult::Err(reason) => serde_json::json!({"ok": false, "reason": reason}),
+    }
+}
+
+/// 標本実行用バッチ照会。入力 JSONL 1行 = 1照会:
+///   {"from": "<node_id>", "to": "<node_id>", "class": "ordinary"}
+/// class は省略時 ordinary。from/to の別名として
+/// origin/destination、from_id/to_id も受ける。
+/// 出力 JSONL は入力順を保ち、各行に from/to/class と
+/// fare コマンドと同じ ok/source/fares/distance_km/passed/
+/// breakdown（無回答は ok:false と reason）を含む。
+fn cmd_fare_batch(opts: &HashMap<String, String>) -> i32 {
+    let data_dir = PathBuf::from(opts.get("data-dir").cloned().unwrap_or_else(|| "data".into()));
+    let input = match opts.get("input") {
+        Some(v) => v.clone(),
+        None => {
+            eprintln!("--input が必要（JSONL、- で標準入力）");
+            return 2;
+        }
+    };
+    let parallel: usize = opts
+        .get("parallel")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1)
+        .max(1);
+    let text = if input == "-" {
+        use std::io::Read;
+        let mut buf = String::new();
+        match std::io::stdin().read_to_string(&mut buf) {
+            Ok(_) => buf,
+            Err(e) => {
+                eprintln!("標準入力読み込み失敗: {e}");
+                return 1;
+            }
+        }
+    } else {
+        match std::fs::read_to_string(&input) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("input 読み込み失敗: {e}");
+                return 1;
+            }
+        }
+    };
+    // 入力を先に全件検証する（壊れた行で途中まで出力しない）。
+    let mut queries: Vec<(String, String, types::VehicleClass)> = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let v: serde_json::Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("input {}行目が JSON でない: {e}", i + 1);
+                return 2;
+            }
+        };
+        let pick = |keys: &[&str]| -> Option<String> {
+            keys.iter()
+                .find_map(|k| v.get(k).and_then(|x| x.as_str()).map(|s| s.to_string()))
+        };
+        let (from, to) = match (
+            pick(&["from", "origin", "from_id"]),
+            pick(&["to", "destination", "to_id"]),
+        ) {
+            (Some(f), Some(t)) => (f, t),
+            _ => {
+                eprintln!("input {}行目に from/to が無い: {line}", i + 1);
+                return 2;
+            }
+        };
+        let class_name = pick(&["class", "vehicle_class"]).unwrap_or_else(|| "ordinary".into());
+        let vc = match types::VehicleClass::from_name(&class_name) {
+            Some(vc) => vc,
+            None => {
+                eprintln!("input {}行目の車種が未知: {class_name}", i + 1);
+                return 2;
+            }
+        };
+        queries.push((from, to, vc));
+    }
+    let store = match load_store_or_exit(&data_dir) {
+        Some(s) => Arc::new(s),
+        None => return 1,
+    };
+    eprintln!(
+        "fare-batch: {}件 parallel={parallel} flags={}",
+        queries.len(),
+        flags::flags().summary()
+    );
+    let queries = Arc::new(queries);
+    let next = Arc::new(AtomicUsize::new(0));
+    let results: Arc<std::sync::Mutex<Vec<Option<String>>>> =
+        Arc::new(std::sync::Mutex::new(vec![None; queries.len()]));
+    let t0 = Instant::now();
+    let mut handles = Vec::new();
+    for _ in 0..parallel {
+        let store = Arc::clone(&store);
+        let queries = Arc::clone(&queries);
+        let next = Arc::clone(&next);
+        let results = Arc::clone(&results);
+        handles.push(std::thread::spawn(move || loop {
+            let idx = next.fetch_add(1, Ordering::SeqCst);
+            if idx >= queries.len() {
+                break;
+            }
+            let (from, to, vc) = &queries[idx];
+            let result = get_fare(&store, store.graph.as_ref(), from, to, *vc);
+            let mut row = fare_result_json(&result);
+            row["from"] = serde_json::json!(from);
+            row["to"] = serde_json::json!(to);
+            row["class"] = serde_json::json!(vc.name());
+            results.lock().unwrap()[idx] = Some(row.to_string());
+        }));
+    }
+    for h in handles {
+        if h.join().is_err() {
+            eprintln!("fare-batch ワーカーが panic した");
+            return 1;
+        }
+    }
+    let results = results.lock().unwrap();
+    let mut out_text = String::new();
+    for row in results.iter() {
+        out_text.push_str(row.as_deref().unwrap_or("{\"ok\":false,\"reason\":\"missing\"}"));
+        out_text.push('\n');
+    }
+    match opts.get("out") {
+        Some(path) => {
+            if let Err(e) = std::fs::write(path, &out_text) {
+                eprintln!("out 書き込み失敗: {e}");
+                return 1;
+            }
+        }
+        None => print!("{out_text}"),
+    }
+    eprintln!(
+        "fare-batch: {}件完了 elapsed={:.1}s",
+        queries.len(),
+        t0.elapsed().as_secs_f64()
+    );
+    0
+}
+
 fn cmd_fare(positional: &[String], opts: &HashMap<String, String>) -> i32 {
     if positional.len() < 3 {
         eprintln!("usage: rsfare fare --data-dir <dir> <from> <to> <class>");
@@ -809,52 +980,33 @@ fn cmd_fare(positional: &[String], opts: &HashMap<String, String>) -> i32 {
     let vc = types::VehicleClass::from_name(&positional[2]).unwrap_or(types::VehicleClass::Ordinary);
     let t0 = Instant::now();
     let result = get_fare(&store, store.graph.as_ref(), &positional[0], &positional[1], vc);
-    match result {
-        FareResult::Ok(body) => {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "ok": true,
-                    "source": body.source,
-                    "fares": {
-                        "normal": body.fares.normal,
-                        "etc": body.fares.etc,
-                        "midnight": body.fares.midnight,
-                        "holiday": body.fares.holiday,
-                    },
-                    "distance_km": body.distance_km,
-                    "passed": body.passed.iter().map(|(id, _)| id).collect::<Vec<_>>(),
-                    "breakdown": body.breakdown.iter().map(|r| serde_json::json!({
-                        "route_id": r.route_id, "route_name": r.route_name,
-                        "company_id": r.company_id, "km": r.km, "fare_share": r.fare_share,
-                    })).collect::<Vec<_>>(),
-                    "elapsed_ms": t0.elapsed().as_millis(),
-                })
-            );
-            0
-        }
-        FareResult::Err(reason) => {
-            println!(
-                "{}",
-                serde_json::json!({"ok": false, "reason": reason, "elapsed_ms": t0.elapsed().as_millis()})
-            );
-            0
-        }
-    }
+    let mut row = fare_result_json(&result);
+    row["elapsed_ms"] = serde_json::json!(t0.elapsed().as_millis());
+    println!("{row}");
+    0
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
-        eprintln!("usage: rsfare <precompute|verify-vectors|bench-origin|fare> [options]");
+        eprintln!("usage: rsfare <precompute|verify-vectors|bench-origin|fare|fare-batch> [options] [--flags name=on,other=off]");
         std::process::exit(2);
     }
     let (positional, opts, _flags) = parse_args(&args[1..]);
+    // フラグはエンジンが触れる前に確定させる（CLI > 環境変数 > 既定）。
+    if let Some(spec) = opts.get("flags") {
+        if let Err(e) = flags::set_cli_flags(spec) {
+            eprintln!("--flags が不正: {e}");
+            std::process::exit(2);
+        }
+    }
+    eprintln!("flags: {}", flags::flags().summary());
     let code = match args[0].as_str() {
         "precompute" => cmd_precompute(&opts),
         "verify-vectors" => cmd_verify_vectors(&opts),
         "bench-origin" => cmd_bench_origin(&opts),
         "fare" => cmd_fare(&positional, &opts),
+        "fare-batch" => cmd_fare_batch(&opts),
         other => {
             eprintln!("不明なサブコマンド: {other}");
             2

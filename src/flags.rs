@@ -1,0 +1,236 @@
+// エンジン変更群のフラグ（立て直し段3、2026-12-28）。
+//
+// 目的: 2026-12-27〜28 に入った変更群を個別に ON/OFF して
+// ablation（全OFFで .70 と差分0か、1つずつ戻して差分を裁定）
+// できるようにする。既定は現行 72g 挙動、ただし ETC優先のみ
+// ユーザー決定で既定 OFF（通常優先）に戻した。
+//
+// フラグ一覧（環境変数 RSFARE_FLAG_<大文字名>、または CLI
+// `--flags name=on,other=off`。CLI が環境変数より優先。
+// `all=on` / `all=off` で一括指定でき、後ろの指定が勝つ）:
+//
+//   etc_priority    既定 OFF
+//     経路選択基準。ON: ETC→通常→距離（7e194d8）。
+//     OFF: 7e194d8 以前の通常優先の意味論に各比較箇所で戻す
+//     （leg/ゲートウェイ/compose は通常スロットのみ、
+//     kv対composition は通常→ETC、代理コストは現金単価、
+//     P3ゲートは通常が厳密に安いこと、等。fare.rs 参照）。
+//   dir_verdict     既定 ON
+//     方向判定3値化（4ae05b5: 強い証拠・支線型一般則・
+//     fallthrough廃止・経路全体の方向違反検査）。
+//     OFF: peer符号→経路中の同路線符号→無条件可（旧
+//     fallthrough）の端点判定に戻し、強い証拠（射影等）と
+//     経路全体検査（折り返し・跳躍展開）を使わない。
+//     ただし leg 符号保持など候補生成側の構造は残るため、
+//     旧エンジンと完全同一にはならない（近似）。
+//   structural_guard 既定 ON
+//     射影guard＋構造規則A/B（bad0fe7）。
+//     OFF: 射影の区間長・外挿範囲guardと構造規則A/Bを外す。
+//   route_positions 既定 ON
+//     ノード×路線位置表 M:route_positions（af68d76、data72g）。
+//     OFF: 位置表を読まず射影等の従来証拠のみで判定する
+//     （データ側の表自体は残る）。
+//   final_rescue    既定 ON
+//     banned再試行の最終段救済＋範囲絞り込み
+//     （f0f863b＋86fd497）。救済は通常探索（leg /
+//     composition / kv初期チェーン）が全て無回答のときにだけ
+//     呼び、既存回答を救済結果で置換しない構造。
+//     OFF: banned再試行を一切しない（通常探索のみ）。
+//     注意: .70 当時は fallback=true 時のみ再試行していたため、
+//     OFF は .70 と完全同一ではない。
+//   physical_check  既定 ON
+//     全段の物理検査（f0f863b＋86fd497 restricted_pair）。
+//     OFF: 再訪・即時Uターン・ns区間・restricted_pair の
+//     検査を外す。
+//   lawler          既定 ON
+//     Yen法の Lawler 改良（6844d73、spur開始位置の繰上げ）。
+//     OFF: 古典的 Yen（毎回 spur を先頭から）。
+//     その他の高速化（27dc313/6844d73 の Fx化・intern・
+//     evict・LegEvaluator共有・LTO等）は出力不変前提だが
+//     証明済み不変ではなく、フラグでは切れない。
+//
+// スロット生成（深夜・休日スロット補完等）はデータ側の変更で
+// エンジンフラグの対象外。
+
+use std::sync::OnceLock;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Flags {
+    pub etc_priority: bool,
+    pub dir_verdict: bool,
+    pub structural_guard: bool,
+    pub route_positions: bool,
+    pub final_rescue: bool,
+    pub physical_check: bool,
+    pub lawler: bool,
+}
+
+impl Default for Flags {
+    fn default() -> Self {
+        Flags {
+            // ユーザー決定（2026-12-28）: ETC優先を外し通常優先。
+            etc_priority: false,
+            dir_verdict: true,
+            structural_guard: true,
+            route_positions: true,
+            final_rescue: true,
+            physical_check: true,
+            lawler: true,
+        }
+    }
+}
+
+/// (名前, 環境変数名) の一覧。summary の並びもこの順。
+pub const FLAG_NAMES: [(&str, &str); 7] = [
+    ("etc_priority", "RSFARE_FLAG_ETC_PRIORITY"),
+    ("dir_verdict", "RSFARE_FLAG_DIR_VERDICT"),
+    ("structural_guard", "RSFARE_FLAG_STRUCTURAL_GUARD"),
+    ("route_positions", "RSFARE_FLAG_ROUTE_POSITIONS"),
+    ("final_rescue", "RSFARE_FLAG_FINAL_RESCUE"),
+    ("physical_check", "RSFARE_FLAG_PHYSICAL_CHECK"),
+    ("lawler", "RSFARE_FLAG_LAWLER"),
+];
+
+impl Flags {
+    fn set(&mut self, name: &str, value: bool) -> Result<(), String> {
+        match name {
+            "etc_priority" => self.etc_priority = value,
+            "dir_verdict" => self.dir_verdict = value,
+            "structural_guard" => self.structural_guard = value,
+            "route_positions" => self.route_positions = value,
+            "final_rescue" => self.final_rescue = value,
+            "physical_check" => self.physical_check = value,
+            "lawler" => self.lawler = value,
+            "all" => {
+                self.etc_priority = value;
+                self.dir_verdict = value;
+                self.structural_guard = value;
+                self.route_positions = value;
+                self.final_rescue = value;
+                self.physical_check = value;
+                self.lawler = value;
+            }
+            other => return Err(format!("未知のフラグ名: {other}")),
+        }
+        Ok(())
+    }
+
+    fn get(&self, name: &str) -> bool {
+        match name {
+            "etc_priority" => self.etc_priority,
+            "dir_verdict" => self.dir_verdict,
+            "structural_guard" => self.structural_guard,
+            "route_positions" => self.route_positions,
+            "final_rescue" => self.final_rescue,
+            "physical_check" => self.physical_check,
+            "lawler" => self.lawler,
+            _ => unreachable!("FLAG_NAMES 以外: {name}"),
+        }
+    }
+
+    /// `etc_priority=0,dir_verdict=1,...` 形式。manifest 記録用。
+    pub fn summary(&self) -> String {
+        FLAG_NAMES
+            .iter()
+            .map(|(name, _)| format!("{name}={}", self.get(name) as u8))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    /// `name=on,other=off` 形式の指定を適用する（後ろが勝つ）。
+    pub fn apply_spec(&mut self, spec: &str) -> Result<(), String> {
+        for part in spec.split(',') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            let (name, value) = part
+                .split_once('=')
+                .ok_or_else(|| format!("フラグ指定は name=on|off 形式: {part}"))?;
+            let value = parse_bool(value.trim())
+                .ok_or_else(|| format!("フラグ値が不正（on/off/1/0/true/false）: {part}"))?;
+            self.set(name.trim(), value)?;
+        }
+        Ok(())
+    }
+
+    fn from_env() -> Flags {
+        let mut flags = Flags::default();
+        for (name, env_name) in FLAG_NAMES {
+            if let Ok(raw) = std::env::var(env_name) {
+                match parse_bool(raw.trim()) {
+                    Some(v) => flags.set(name, v).unwrap(),
+                    // 不正値を黙って既定に倒すと ablation が静かに
+                    // 狂うため、即座に落とす。
+                    None => panic!("{env_name} の値が不正（on/off/1/0/true/false）: {raw}"),
+                }
+            }
+        }
+        flags
+    }
+}
+
+fn parse_bool(s: &str) -> Option<bool> {
+    match s.to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+static FLAGS: OnceLock<Flags> = OnceLock::new();
+
+/// プロセス共通のフラグ。初回呼び出し時に環境変数から確定する。
+/// CLI `--flags` は [`set_cli_flags`] でこれより先に設定すること。
+pub fn flags() -> &'static Flags {
+    FLAGS.get_or_init(Flags::from_env)
+}
+
+/// CLI `--flags name=on,...` を適用する。環境変数の上に重ねる。
+/// エンジンが既にフラグを確定した後では呼べない。
+pub fn set_cli_flags(spec: &str) -> Result<(), String> {
+    let mut flags = Flags::from_env();
+    flags.apply_spec(spec)?;
+    FLAGS
+        .set(flags)
+        .map_err(|_| "フラグは既に確定済み（CLI指定が遅すぎる）".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_72g_except_etc_priority_off() {
+        let f = Flags::default();
+        assert!(!f.etc_priority, "ETC優先は既定OFF（通常優先）");
+        assert!(f.dir_verdict);
+        assert!(f.structural_guard);
+        assert!(f.route_positions);
+        assert!(f.final_rescue);
+        assert!(f.physical_check);
+        assert!(f.lawler);
+    }
+
+    #[test]
+    fn spec_all_off_then_one_on() {
+        let mut f = Flags::default();
+        f.apply_spec("all=off,dir_verdict=on").unwrap();
+        assert!(!f.etc_priority);
+        assert!(f.dir_verdict);
+        assert!(!f.final_rescue);
+        assert!(!f.lawler);
+        assert_eq!(
+            f.summary(),
+            "etc_priority=0,dir_verdict=1,structural_guard=0,route_positions=0,final_rescue=0,physical_check=0,lawler=0"
+        );
+    }
+
+    #[test]
+    fn spec_rejects_unknown_and_bad_value() {
+        let mut f = Flags::default();
+        assert!(f.apply_spec("nope=on").is_err());
+        assert!(f.apply_spec("lawler=maybe").is_err());
+        assert!(f.apply_spec("lawler").is_err());
+    }
+}

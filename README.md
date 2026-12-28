@@ -43,6 +43,9 @@ cargo build --release
 # 1件照会
 ./target/release/rsfare fare --data-dir <data> <from> <to> <class>
 
+# 標本バッチ照会（入力JSONL: {"from":..,"to":..,"class":"ordinary"}、class省略可）
+./target/release/rsfare fare-batch --data-dir <data> --input sample.jsonl --out result.jsonl --parallel 4
+
 # テストベクタ検証
 ./target/release/rsfare verify-vectors --data-dir <data> --vectors <jsonl> --parallel 4
 
@@ -84,3 +87,25 @@ cargo build --release
     TS と同じ閾値。スレッド間で共有（Mutex）
   - 座標キー生成（fixed.rs の String(number) 相当）は実データで
     一致確認済みだが、浮動小数点の文字列表現が変わるデータでは要確認
+
+## エンジンフラグ（ablation用、2026-12-28）
+
+2026-12-27〜28 の変更群を個別に ON/OFF できる。指定方法は
+CLI `--flags name=on,other=off`（全コマンド共通、`all=off` で
+一括）または環境変数 `RSFARE_FLAG_<大文字名>=on|off`（CLI優先）。
+起動時に stderr へ `flags: ...` を出し、precompute の manifest
+にも記録して異なるフラグの結果を再利用しない。
+
+| フラグ | 既定 | 内容 |
+|---|---|---|
+| `etc_priority` | **OFF** | 経路選択。ON=ETC→通常→距離（7e194d8）、OFF=通常優先（7e194d8以前の意味論）。ユーザー決定で既定OFF |
+| `dir_verdict` | ON | 方向判定3値化（4ae05b5）。OFF=peer符号→経路符号→無条件可の旧判定（近似） |
+| `structural_guard` | ON | 射影guard＋構造規則A/B（bad0fe7） |
+| `route_positions` | ON | ノード×路線位置表 M:route_positions（af68d76） |
+| `final_rescue` | ON | banned再試行の最終段救済＋範囲絞り込み（f0f863b/86fd497）。通常探索が無回答のときだけ呼ぶ |
+| `physical_check` | ON | 全段の物理検査（再訪/Uターン/ns/restricted_pair） |
+| `lawler` | ON | Yen法のLawler改良（6844d73）。OFF=古典的Yen |
+
+その他の高速化（Fx化・intern・evict・LegEvaluator共有・LTO等）は
+出力不変前提だが証明済み不変ではなく、フラグでは切れない。
+スロット生成はデータ側の変更でフラグ対象外。詳細は `src/flags.rs`。
