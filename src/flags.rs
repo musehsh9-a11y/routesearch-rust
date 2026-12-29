@@ -69,6 +69,8 @@
 //     Unknown、全経路走査では Violation）に限り、回答距離が
 //     直線距離の2倍以上かつ差50km以上なら無回答にする対処
 //     （測定用）。一般候補には適用しない。all= の対象外。
+//   portal_violation_fix 既定 OFF
+//     禁止側ポータル跳躍の物理不可能判定（測定用）。all= の対象外。
 //   lawler          既定 ON
 //     Yen法の Lawler 改良（6844d73、spur開始位置の繰上げ）。
 //     OFF: 古典的 Yen（毎回 spur を先頭から）。
@@ -96,6 +98,7 @@ pub struct Flags {
     pub slot_null_avoid: bool,
     pub rescue_compare: bool,
     pub detour_guard_revived: bool,
+    pub portal_violation_fix: bool,
 }
 
 impl Default for Flags {
@@ -117,12 +120,13 @@ impl Default for Flags {
             slot_null_avoid: false,
             rescue_compare: false,
             detour_guard_revived: false,
+            portal_violation_fix: false,
         }
     }
 }
 
 /// (名前, 環境変数名) の一覧。summary の並びもこの順。
-pub const FLAG_NAMES: [(&str, &str); 13] = [
+pub const FLAG_NAMES: [(&str, &str); 14] = [
     ("etc_priority", "RSFARE_FLAG_ETC_PRIORITY"),
     ("dir_verdict", "RSFARE_FLAG_DIR_VERDICT"),
     ("structural_guard", "RSFARE_FLAG_STRUCTURAL_GUARD"),
@@ -136,6 +140,7 @@ pub const FLAG_NAMES: [(&str, &str); 13] = [
     ("slot_null_avoid", "RSFARE_FLAG_SLOT_NULL_AVOID"),
     ("rescue_compare", "RSFARE_FLAG_RESCUE_COMPARE"),
     ("detour_guard_revived", "RSFARE_FLAG_DETOUR_GUARD_REVIVED"),
+    ("portal_violation_fix", "RSFARE_FLAG_PORTAL_VIOLATION_FIX"),
 ];
 
 impl Flags {
@@ -154,6 +159,7 @@ impl Flags {
             "slot_null_avoid" => self.slot_null_avoid = value,
             "rescue_compare" => self.rescue_compare = value,
             "detour_guard_revived" => self.detour_guard_revived = value,
+            "portal_violation_fix" => self.portal_violation_fix = value,
             "all" => {
                 self.etc_priority = value;
                 self.dir_verdict = value;
@@ -183,6 +189,7 @@ impl Flags {
             "slot_null_avoid" => self.slot_null_avoid,
             "rescue_compare" => self.rescue_compare,
             "detour_guard_revived" => self.detour_guard_revived,
+            "portal_violation_fix" => self.portal_violation_fix,
             _ => unreachable!("FLAG_NAMES 以外: {name}"),
         }
     }
@@ -275,6 +282,7 @@ mod tests {
         assert!(!f.slot_null_avoid);
         assert!(!f.rescue_compare);
         assert!(!f.detour_guard_revived);
+        assert!(!f.portal_violation_fix);
     }
 
     #[test]
@@ -287,7 +295,7 @@ mod tests {
         assert!(!f.lawler);
         assert_eq!(
             f.summary(),
-            "etc_priority=0,dir_verdict=1,structural_guard=0,route_positions=0,final_rescue=0,physical_check=0,lawler=0,weakscan_contiguous=1,candidate_pool_fix=0,normal_pool_fix=0,slot_null_avoid=0,rescue_compare=0,detour_guard_revived=0"
+            "etc_priority=0,dir_verdict=1,structural_guard=0,route_positions=0,final_rescue=0,physical_check=0,lawler=0,weakscan_contiguous=1,candidate_pool_fix=0,normal_pool_fix=0,slot_null_avoid=0,rescue_compare=0,detour_guard_revived=0,portal_violation_fix=0"
         );
     }
 

@@ -1632,12 +1632,194 @@ fn endpoint_strong_sign(
     Some(sign_i64(diff))
 }
 
+/// 禁止側ポータル跳躍の物理不可能判定（portal_violation_fix、測定用）。
+///
+/// 端点がハーフICで、経路の最初/最後の hop が別路線への跳躍
+/// （kv ペア leg・ポータル双子）の場合、強い証拠は射影距離6km超や
+/// 双子同座標で符号が決まらず Unknown になり、禁止側への直行表現
+/// （御坊南→吹田JCT、富士吉田→中央道双子、代々木/幡ヶ谷→保土ヶ谷
+/// バイパスのループ省略型）が採用されていた。
+///
+/// 判定は場当たり例外ではなく次の原則による:
+/// 1. 跳躍先（双子の場合はその先のノード）の端点路線上の位置が
+///    禁止側にある（射影距離の上限を外して符号だけ見る）。
+/// 2. leg 距離表現が直行相当（ショートカット）である:
+///    - 双子ポータル跳躍は距離0で、後続 leg は直行グラフ距離。
+///    - kv ペアに当該車種の公表距離 d がある場合はループ込み
+///      表現として残す（代々木 ordinary 51.4km）。
+///    - 普通車 d があるのに当該車種 d が無く、グラフ最短距離が
+///      公表距離より大きく短い場合はループ省略（37.1km型）。
+///    - 公表距離が全車種に無くペア料金だけがある場合は leg 距離が
+///      グラフ最短距離で直行相当（御坊南型）。
+///    - ペア自体が無い跳躍（みえ朝日型の合成境界）は落とさない。
+fn portal_shortcut_violation(
+    store: &Store,
+    graph: Option<&Graph>,
+    endpoint: &str,
+    path: &[String],
+    entry: bool,
+    dir: f64,
+    vc: Option<VehicleClass>,
+) -> bool {
+    if !crate::flags::flags().portal_violation_fix {
+        return false;
+    }
+    let vc = match vc {
+        Some(v) => v,
+        None => return false,
+    };
+    if path.len() < 2 {
+        return false;
+    }
+    let em = match node_meta(store, endpoint) {
+        Some(m) => m,
+        None => return false,
+    };
+    if em.access.as_deref() != Some("half") || em.route.is_empty() {
+        return false;
+    }
+    let eord = match em.ord {
+        Some(o) => o,
+        None => return false,
+    };
+    let neighbor = if entry { &path[1] } else { &path[path.len() - 2] };
+    if neighbor == endpoint {
+        return false;
+    }
+    let nm = match node_meta(store, neighbor) {
+        Some(m) => m,
+        None => return false,
+    };
+    let group = em.ord_group.as_deref().unwrap_or("");
+    if nm.route == em.route && nm.ord_group.as_deref().unwrap_or("") == group {
+        return false;
+    }
+    // 双子ポータル（同座標・portal_adj）かどうか。
+    let twin = store
+        .statics
+        .portal_adj
+        .get(endpoint)
+        .map(|peers| peers.iter().any(|p| p == neighbor))
+        .unwrap_or(false)
+        || match (em.lat, em.lon, nm.lat, nm.lon) {
+            (Some(a), Some(b), Some(c), Some(d)) => {
+                (a - c).abs() < 0.002 && (b - d).abs() < 0.002
+            }
+            _ => false,
+        };
+    let effective: &String = if twin && path.len() >= 3 {
+        if entry { &path[2] } else { &path[path.len() - 3] }
+    } else if twin {
+        // 双子だけの step 経路では先が見えないため判定しない
+        // （全体経路の判定で捕捉する）。
+        return false;
+    } else {
+        neighbor
+    };
+    if effective == endpoint {
+        return false;
+    }
+    let pos = match route_position(store, graph, effective, &em.route, group, endpoint) {
+        Some((pos, _)) => pos,
+        // 射影guard（区間1km未満・外挿t範囲外）で位置が決まらない
+        // 遠方跳躍先は、guard無しの最近点射影で符号だけ取る
+        // （御坊南→吹田JCTは全区間 t>2 で位置表・射影とも None）。
+        None => match portal_projection_pos(store, effective, &em.route, group) {
+            Some(pos) => pos,
+            None => return false,
+        },
+    };
+    let diff = if entry { pos - eord } else { eord - pos };
+    if diff.abs() < 0.05 || sign_i64(diff) as f64 == dir {
+        return false;
+    }
+    // ここから禁止側。距離表現が直行相当かを見る。
+    if twin {
+        return true;
+    }
+    let pair_vc = store
+        .pairs
+        .get(endpoint, neighbor, vc)
+        .or_else(|| store.pairs.get(neighbor, endpoint, vc));
+    if let Some(p) = pair_vc {
+        if p.d.map(|d| d > 0.0).unwrap_or(false) {
+            // 公表距離込み（ループ込み）表現は残す。
+            return false;
+        }
+    }
+    let ord_d = store
+        .pairs
+        .get(endpoint, neighbor, VehicleClass::Ordinary)
+        .or_else(|| store.pairs.get(neighbor, endpoint, VehicleClass::Ordinary))
+        .and_then(|p| p.d)
+        .filter(|d| *d > 0.0);
+    if let Some(d) = ord_d {
+        // グラフ経路が無い場合は leg 距離が座標推定（直線×1.3）に
+        // 落ちる。代々木→保土ヶ谷バイパスは公表51.4km（ループ込み）
+        // に対し推定37.1kmで、ループ省略型そのもの。
+        let gd = graph_dist_km(graph, endpoint, neighbor);
+        return gd == 0.0 || (gd < d - 2.0 && gd < d * 0.9);
+    }
+    // 公表距離が全車種に無いペア料金 leg は距離がグラフ最短
+    // （直行相当）。ペア自体が無い合成境界は落とさない。
+    pair_vc
+        .map(|p| p.n.is_some() || p.e.is_some())
+        .unwrap_or(false)
+}
+
+
+/// guard無しの路線ポリライン最近点射影（補間ord）。遠方跳躍先の
+/// 禁止側符号を取るためだけに使う。距離は返さない。
+fn portal_projection_pos(
+    store: &Store,
+    x: &str,
+    route: &str,
+    group: &str,
+) -> Option<f64> {
+    let xm = node_meta(store, x)?;
+    let (lat, lon) = (xm.lat?, xm.lon?);
+    let cand = store
+        .statics
+        .route_positions
+        .get(&(route.to_string(), group.to_string()))?;
+    if cand.len() < 2 {
+        return None;
+    }
+    let kx = 111.32 * lat.to_radians().cos();
+    let (px, py) = (lon * kx, lat * 110.57);
+    let mut best: Option<(f64, f64)> = None;
+    for w in cand.windows(2) {
+        let (oa, la, loa) = w[0];
+        let (ob, lb, lob) = w[1];
+        if oa == ob {
+            continue;
+        }
+        let (ax, ay) = (loa * kx, la * 110.57);
+        let (bx, by) = (lob * kx, lb * 110.57);
+        let (dx, dy) = (bx - ax, by - ay);
+        let l2 = dx * dx + dy * dy;
+        if l2 == 0.0 {
+            continue;
+        }
+        let t = ((px - ax) * dx + (py - ay) * dy) / l2;
+        let tc = t.clamp(0.0, 1.0);
+        let d = ((px - (ax + tc * dx)).powi(2) + (py - (ay + tc * dy)).powi(2)).sqrt();
+        let pos = oa + t * (ob - oa);
+        if best.map(|(bd, _)| d < bd).unwrap_or(true) {
+            best = Some((d, pos));
+        }
+    }
+    best.map(|(_, pos)| pos)
+}
+
+
 fn entry_verdict(
     store: &Store,
     graph: Option<&Graph>,
     from_id: &str,
     path: &[String],
     peer: Option<&str>,
+    vc: Option<VehicleClass>,
 ) -> DirVerdict {
     let dir = match node_meta(store, from_id).and_then(|m| m.entry_dir) {
         Some(d) => d,
@@ -1681,6 +1863,13 @@ fn entry_verdict(
             DirVerdict::Violation
         };
     }
+    // 禁止側ポータル跳躍は peer 符号より先に見る。遠方 peer の
+    // 射影符号は偶然許可側に倒れることがあり（御坊南→福岡で
+    // peer 射影が南端に落ち entry_dir と一致）、物理不可能な
+    // 跳躍を Ok にしてしまうため。
+    if portal_shortcut_violation(store, graph, from_id, path, true, dir, vc) {
+        return DirVerdict::Violation;
+    }
     if let Some(peer) = peer {
         if let Some(sign) = ord_sign_of(store, from_id, peer) {
             if sign != 0 {
@@ -1708,6 +1897,7 @@ fn exit_verdict(
     to_id: &str,
     path: &[String],
     peer: Option<&str>,
+    vc: Option<VehicleClass>,
 ) -> DirVerdict {
     let dir = match node_meta(store, to_id).and_then(|m| m.exit_dir) {
         Some(d) => d,
@@ -1751,6 +1941,9 @@ fn exit_verdict(
             DirVerdict::Violation
         };
     }
+    if portal_shortcut_violation(store, graph, to_id, path, false, dir, vc) {
+        return DirVerdict::Violation;
+    }
     if let Some(peer) = peer {
         if let Some(sign) = ord_sign_of(store, peer, to_id) {
             if sign != 0 {
@@ -1778,8 +1971,9 @@ fn entry_dir_ok(
     from_id: &str,
     path: &[String],
     peer: Option<&str>,
+    vc: Option<VehicleClass>,
 ) -> bool {
-    entry_verdict(store, graph, from_id, path, peer) != DirVerdict::Violation
+    entry_verdict(store, graph, from_id, path, peer, vc) != DirVerdict::Violation
 }
 
 fn exit_dir_ok(
@@ -1788,8 +1982,9 @@ fn exit_dir_ok(
     to_id: &str,
     path: &[String],
     peer: Option<&str>,
+    vc: Option<VehicleClass>,
 ) -> bool {
-    exit_verdict(store, graph, to_id, path, peer) != DirVerdict::Violation
+    exit_verdict(store, graph, to_id, path, peer, vc) != DirVerdict::Violation
 }
 
 fn endpoint_dir_ok(
@@ -1798,9 +1993,10 @@ fn endpoint_dir_ok(
     from_id: &str,
     to_id: &str,
     path: &[String],
+    vc: Option<VehicleClass>,
 ) -> bool {
-    entry_dir_ok(store, graph, from_id, path, Some(to_id))
-        && exit_dir_ok(store, graph, to_id, path, Some(from_id))
+    entry_dir_ok(store, graph, from_id, path, Some(to_id), vc)
+        && exit_dir_ok(store, graph, to_id, path, Some(from_id), vc)
 }
 
 /// leg の進入・退出符号（leg 始点路線・終点路線上の進行符号）。
@@ -1943,14 +2139,15 @@ fn path_direction_violation(
     // 通常段 base 候補がAで落ちると国道7号合成の採用条件も崩れて
     // 正当回答が無回答化した）。規則Bは常時適用する。
     apply_revisit_rule: bool,
+    vc: Option<VehicleClass>,
 ) -> Option<(usize, &'static str)> {
     if path.len() < 2 {
         return None;
     }
-    if entry_verdict(store, graph, from_id, path, Some(to_id)) == DirVerdict::Violation {
+    if entry_verdict(store, graph, from_id, path, Some(to_id), vc) == DirVerdict::Violation {
         return Some((0, "entry"));
     }
-    if exit_verdict(store, graph, to_id, path, Some(from_id)) == DirVerdict::Violation {
+    if exit_verdict(store, graph, to_id, path, Some(from_id), vc) == DirVerdict::Violation {
         return Some((path.len() - 1, "exit"));
     }
     if !crate::flags::flags().dir_verdict {
@@ -2704,11 +2901,11 @@ fn compliant_shortest_leg(
     let (dist, path) = if path_uses_route7(&path)
         && (endpoint_dir
             .entry_peer
-            .map(|peer| !entry_dir_ok(store, Some(graph), a, &path, Some(peer)))
+            .map(|peer| !entry_dir_ok(store, Some(graph), a, &path, Some(peer), Some(vc)))
             .unwrap_or(false)
             || endpoint_dir
                 .exit_peer
-                .map(|peer| !exit_dir_ok(store, Some(graph), b, &path, Some(peer)))
+                .map(|peer| !exit_dir_ok(store, Some(graph), b, &path, Some(peer), Some(vc)))
                 .unwrap_or(false))
     {
         route7_banned_shortest(graph, a, b)?
@@ -2721,12 +2918,12 @@ fn compliant_shortest_leg(
     // fallback=true のときのみ。
     if dir_filter_active(fallback) {
         if let Some(peer) = endpoint_dir.entry_peer {
-            if !entry_dir_ok(store, Some(graph), a, &path, Some(peer)) {
+            if !entry_dir_ok(store, Some(graph), a, &path, Some(peer), Some(vc)) {
                 return None;
             }
         }
         if let Some(peer) = endpoint_dir.exit_peer {
-            if !exit_dir_ok(store, Some(graph), b, &path, Some(peer)) {
+            if !exit_dir_ok(store, Some(graph), b, &path, Some(peer), Some(vc)) {
                 return None;
             }
         }
@@ -3013,11 +3210,11 @@ fn leg_fare_uncached(
     let gate_dir_ok_path = |path: &[String]| -> bool {
         endpoint_dir
             .entry_peer
-            .map(|peer| entry_dir_ok(store, graph, a, path, Some(peer)))
+            .map(|peer| entry_dir_ok(store, graph, a, path, Some(peer), Some(vc)))
             .unwrap_or(true)
             && endpoint_dir
                 .exit_peer
-                .map(|peer| exit_dir_ok(store, graph, b, path, Some(peer)))
+                .map(|peer| exit_dir_ok(store, graph, b, path, Some(peer), Some(vc)))
                 .unwrap_or(true)
     };
     let dir_ok_path = |path: &[String]| -> bool {
@@ -3049,11 +3246,11 @@ fn leg_fare_uncached(
                     if path_uses_route7(&pth)
                         && (endpoint_dir
                             .entry_peer
-                            .map(|peer| !entry_dir_ok(store, Some(g), a, &pth, Some(peer)))
+                            .map(|peer| !entry_dir_ok(store, Some(g), a, &pth, Some(peer), Some(vc)))
                             .unwrap_or(false)
                             || endpoint_dir
                                 .exit_peer
-                                .map(|peer| !exit_dir_ok(store, Some(g), b, &pth, Some(peer)))
+                                .map(|peer| !exit_dir_ok(store, Some(g), b, &pth, Some(peer), Some(vc)))
                                 .unwrap_or(false))
                     {
                         route7_banned_shortest(g, a, b).or(Some((d, pth)))
@@ -4098,6 +4295,7 @@ fn compose_run(
                         self.trip_from,
                         &full_path,
                         Some(self.trip_to),
+                        Some(self.vc),
                     )
                 {
                     return None;
@@ -4110,6 +4308,7 @@ fn compose_run(
                         self.trip_to,
                         &full_path,
                         Some(self.trip_from),
+                        Some(self.vc),
                     )
                 {
                     return None;
@@ -4552,7 +4751,7 @@ fn compose_run(
                     let mut full = u.rec.path.clone();
                     full.extend_from_slice(&tail);
                     if dir_filter_active(fallback)
-                        && path_direction_violation(store, graph, from, to, &full, fallback)
+                        && path_direction_violation(store, graph, from, to, &full, fallback, Some(vc))
                             .is_some()
                     {
                         continue;
@@ -4707,7 +4906,7 @@ fn compose_run(
             // 最終 leg では経路全体の方向違反で判定する（次善探索）。
             if v == to
                 && dir_filter_active(fallback)
-                && path_direction_violation(store, graph, from, to, &path, fallback).is_some()
+                && path_direction_violation(store, graph, from, to, &path, fallback, Some(vc)).is_some()
             {
                 continue;
             }
@@ -5357,7 +5556,7 @@ fn kv_explore(
             // 端点方向に反する遷移は使わない。
             if step_filter_active && u == from {
                 let step_path = [from.to_string(), v.to_string()];
-                if entry_verdict(store, graph, from, &step_path, entry_peer)
+                if entry_verdict(store, graph, from, &step_path, entry_peer, Some(vc))
                     == DirVerdict::Violation
                 {
                     return;
@@ -5366,7 +5565,7 @@ fn kv_explore(
             if let Some(to) = trip_to {
                 if step_filter_active && v == to {
                     let step_path = [u.clone(), to.to_string()];
-                    if exit_verdict(store, graph, to, &step_path, Some(from))
+                    if exit_verdict(store, graph, to, &step_path, Some(from), Some(vc))
                         == DirVerdict::Violation
                     {
                         return;
@@ -5863,7 +6062,7 @@ fn kv_price_path(
     }
     if dir_filter_active(fallback) {
         if let Some((pos, _kind)) =
-            path_direction_violation(store, graph, from, to, &path, apply_revisit_rule)
+            path_direction_violation(store, graph, from, to, &path, apply_revisit_rule, Some(vc))
         {
             let leg_idx = path_leg.get(pos).copied().unwrap_or(0);
             return (None, ban_for_leg(leg_idx));
@@ -6249,7 +6448,7 @@ fn get_fare_inner(
             let mut graph_dist = 0.0;
             if let Some(g) = graph {
                 let sp = g.shortest_path(from, to).and_then(|(d, pth)| {
-                    if path_uses_route7(&pth) && !endpoint_dir_ok(store, graph, from, to, &pth) {
+                    if path_uses_route7(&pth) && !endpoint_dir_ok(store, graph, from, to, &pth, Some(vc)) {
                         route7_banned_shortest(g, from, to).or(Some((d, pth)))
                     } else {
                         Some((d, pth))
@@ -6280,7 +6479,7 @@ fn get_fare_inner(
             // fallback の有無によらず経路全体の方向違反で判定。
             let passed_ids: Vec<String> = passed.iter().map(|(id, _)| id.clone()).collect();
             if (!dir_filter_active(fallback)
-                || path_direction_violation(store, graph, from, to, &passed_ids, fallback)
+                || path_direction_violation(store, graph, from, to, &passed_ids, fallback, Some(vc))
                     .is_none())
                 && physical_ok(graph, &passed_ids)
             {
@@ -6358,7 +6557,7 @@ fn get_fare_inner(
                         if let Some(g) = graph {
                             let sp = g.shortest_path(from, to).and_then(|(d, pth)| {
                                 if path_uses_route7(&pth)
-                                    && !endpoint_dir_ok(store, graph, from, to, &pth)
+                                    && !endpoint_dir_ok(store, graph, from, to, &pth, Some(vc))
                                 {
                                     route7_banned_shortest(g, from, to).or(Some((d, pth)))
                                 } else {
@@ -6387,6 +6586,7 @@ fn get_fare_inner(
                                 to,
                                 &passed_ids,
                                 fallback,
+                                Some(vc),
                             )
                             .is_none())
                             && physical_ok(graph, &passed_ids)
@@ -6510,7 +6710,7 @@ fn get_fare_inner(
                                 ids.push(to.to_string());
                                 if dir_filter_active(fallback)
                                     && path_direction_violation(
-                                        store, graph, from, to, &ids, fallback,
+                                        store, graph, from, to, &ids, fallback, Some(vc),
                                     )
                                     .is_some()
                                 {
@@ -7804,6 +8004,7 @@ fn get_fare_checked_attempt(
                 to,
                 &passed_ids,
                 fallback || rescue_only,
+                Some(vc),
             )
         {
             let reason = if kind == "exit" {
