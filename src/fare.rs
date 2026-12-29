@@ -99,11 +99,34 @@ thread_local! {
 /// （601/1187型: 通常枠は安いが抑制され、ETC値上げだけが残る）
 /// ため、ETC→通常→距離で比べる。通常枠が実際に提示される
 /// OD では従来どおり通常優先（fare_key）。null は INF。
-fn fare_key_select(fares: &FareSet, dist: f64) -> (f64, f64, f64) {
-    if normal_pool_fix() && ETC_ONLY_SELECT.with(|c| c.get()) {
-        fare_key_with(true, fares, dist)
+///
+/// slot_null_avoid 時は深夜・休日枠の null 化を避けるため、
+/// 主スロットを1,000円帯（切り上げ）で比べ、帯内では深夜・
+/// 休日 null 数（少ない方）→主スロット実額→次スロット→距離
+/// の順で比べる。主スロット優先は維持するが、帯内の主スロット
+/// 差（最大で1,000円未満）では枠の欠落回避を優先する。深夜・
+/// 休日割引額は通常数千円規模であり、主スロットが数百円安い
+/// 代わりに割引枠が消える候補は、割引時間帯の利用者にとって
+/// 実質値上げになるため。帯を跨ぐ主スロット差では従来どおり
+/// 主スロットの安い候補が勝つ（値下げを大きく削らない）。
+/// 帯境界では数十円の差でも帯が変わる境界効果がある。
+fn fare_key_select(fares: &FareSet, dist: f64) -> (f64, u8, f64, f64, f64) {
+    let (main, secondary, dist) =
+        if normal_pool_fix() && ETC_ONLY_SELECT.with(|c| c.get()) {
+            fare_key_with(true, fares, dist)
+        } else {
+            fare_key(fares, dist)
+        };
+    if crate::flags::flags().slot_null_avoid {
+        let band = if main.is_finite() {
+            (main / 1000.0).ceil() * 1000.0
+        } else {
+            f64::INFINITY
+        };
+        let nulls = fares.midnight.is_none() as u8 + fares.holiday.is_none() as u8;
+        (band, nulls, main, secondary, dist)
     } else {
-        fare_key(fares, dist)
+        (main, 0, main, secondary, dist)
     }
 }
 
@@ -168,7 +191,8 @@ fn graph_dist_km(graph: Option<&Graph>, a: &str, b: &str) -> f64 {
 // 距離欠損の機械補完（2026-12-21）。TS estDistKm と同一計算:
 // 公式距離（ペア表 d / グラフ最短距離）が無い leg は両端座標の
 // 直線距離×1.3 で埋める。料金には触れない。
-fn est_dist_km(store: &Store, a: &str, b: &str) -> f64 {
+/// 端点座標の直線距離km（haversine）。座標欠落時は0。
+fn straight_dist_km(store: &Store, a: &str, b: &str) -> f64 {
     if a == b {
         return 0.0;
     }
@@ -185,10 +209,27 @@ fn est_dist_km(store: &Store, a: &str, b: &str) -> f64 {
     let rad = std::f64::consts::PI / 180.0;
     let h = ((lat2 - lat1) * rad / 2.0).sin().powi(2)
         + (lat1 * rad).cos() * (lat2 * rad).cos() * ((lon2 - lon1) * rad / 2.0).sin().powi(2);
-    let straight = 6371.0 * 2.0 * h.sqrt().asin();
-    // 同座標ツインでも下限 0.1km（TS estDistKm と同一）。
+    6371.0 * 2.0 * h.sqrt().asin()
+}
+
+fn est_dist_km(store: &Store, a: &str, b: &str) -> f64 {
+    if a == b {
+        return 0.0;
+    }
+    let straight = straight_dist_km(store, a, b);
     if straight <= 0.0 {
-        return 0.1;
+        // 座標欠落（straight=0で a!=b）は従来どおり0、
+        // 同座標ツインは下限0.1km（TS estDistKm と同一）。
+        let known = |id: &str| {
+            store
+                .meta
+                .node_by_id
+                .get(id)
+                .map(|&i| &store.meta.nodes[i])
+                .map(|n| n.lat.is_some() && n.lon.is_some())
+                .unwrap_or(false)
+        };
+        return if known(a) && known(b) { 0.1 } else { 0.0 };
     }
     (js_round(straight * 1.3 * 10.0) / 10.0).max(0.1)
 }
@@ -1188,6 +1229,63 @@ fn weak_sign(store: &Store, endpoint: &str, path: &[String], entry: bool) -> Opt
         }
     }
     None
+}
+
+/// 弱い証拠の符号（全経路走査、weakscan_contiguous OFF 相当）。
+fn full_weak_sign(store: &Store, endpoint: &str, path: &[String], entry: bool) -> Option<i64> {
+    if entry {
+        for id in path.iter().skip(1) {
+            if let Some(sign) = ord_sign_of(store, endpoint, id) {
+                if sign != 0 {
+                    return Some(sign);
+                }
+            }
+        }
+    } else {
+        let upto = path.len().saturating_sub(1);
+        for id in path[..upto].iter().rev() {
+            if let Some(sign) = ord_sign_of(store, id, endpoint) {
+                if sign != 0 {
+                    return Some(sign);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 弱スキャン連続限定で復活した候補か。端点判定が連続限定では
+/// Unknown（強い証拠・peer・連続区間の弱い証拠のいずれでも
+/// 決まらない）で、全経路走査の弱い証拠では Violation になる
+/// 場合に true。連続限定以前は方向違反として落ちていた候補で、
+/// F新規回答32件型（大回り4件を含む）はこの形。強い証拠等で
+/// Ok と決まる既存合法回答は対象外。
+fn revived_by_weakscan(
+    store: &Store,
+    graph: Option<&Graph>,
+    from: &str,
+    to: &str,
+    path: &[String],
+) -> bool {
+    let entry_revived = match node_meta(store, from).and_then(|m| m.entry_dir) {
+        Some(dir) => {
+            entry_verdict(store, graph, from, path, Some(to)) == DirVerdict::Unknown
+                && full_weak_sign(store, from, path, true)
+                    .map(|sign| sign as f64 != dir)
+                    .unwrap_or(false)
+        }
+        None => false,
+    };
+    let exit_revived = match node_meta(store, to).and_then(|m| m.exit_dir) {
+        Some(dir) => {
+            exit_verdict(store, graph, to, path, Some(from)) == DirVerdict::Unknown
+                && full_weak_sign(store, to, path, false)
+                    .map(|sign| sign as f64 != dir)
+                    .unwrap_or(false)
+        }
+        None => false,
+    };
+    entry_revived || exit_revived
 }
 
 /// peer 符号で入口方向が確定する場合は Some(可否)、経路符号を
@@ -4842,7 +4940,7 @@ fn kv_chain_run(
         extra_key,
     );
     let final_key = tree.first_pop.get(to)?.clone();
-    let (result, mut ban_edge) = kv_price_path(
+    let (result, ban_edge) = kv_price_path(
         store,
         graph,
         from,
@@ -4865,10 +4963,19 @@ fn kv_chain_run(
     let pool_fix = crate::flags::flags().candidate_pool_fix && allow_retry;
     let mut best_rescue: Option<CompResult> = None;
     if result.is_some() {
-        // 初期候補（Dijkstra最安proxy経路）がそのまま通る場合は
-        // 順序の問題がないため従来どおり即採用する。収集は
-        // 却下を経て再試行で通った候補に対してのみ行う。
-        return result;
+        if !(pool_fix && crate::flags::flags().rescue_compare) {
+            // 初期候補（Dijkstra最安proxy経路）がそのまま通る場合は
+            // 順序の問題がないため従来どおり即採用する。収集は
+            // 却下を経て再試行で通った候補に対してのみ行う。
+            return result;
+        }
+        // rescue_compare: 初期候補が通っても即採用せず、最終 leg
+        // 開始遷移を禁止して次善候補を集める（上限6回不変）。
+        // 通常段回答より安い救済候補は、初期候補の次善として
+        // 現れる型（いよ小松発群等）があるため。初期候補自体も
+        // 収集対象に含め、最安を選ぶ。最初 leg の禁止も試したが、
+        // FKF着型で合法接近候補への到達を妨げ悪化したため入れない。
+        best_rescue = result;
     }
     // banned 再試行は最終段のみ（2026-12-27 方針）。通常段で
     // 再試行候補が後段 composition(true) の既存回答を比較なしに
@@ -4884,6 +4991,7 @@ fn kv_chain_run(
     // ためキャッシュ木を使わず都度探索する。6回使い切ったら
     // 救済なしとして無回答に倒す（違反経路では答えない）。
     let mut banned: HashSet<String> = HashSet::new();
+    let mut ban_edge = ban_edge;
     for _ in 0..6 {
         let edge = match ban_edge {
             Some(e) if !banned.contains(&e) => e,
@@ -6621,6 +6729,37 @@ fn get_fare_inner(
         best
     };
 
+    // rescue_compare: 通常段に回答があっても救済段（banned再試行
+    // kv_chain）の候補を生成し、通常段回答と fare_key_select で
+    // 比較して選ぶ。救済候補が厳密に良い場合のみ置換する。
+    // 再試行上限6回は kv_chain_run 内で不変。published/flat/
+    // gateway/leg の早期回答とは比較しない（通常段回答が対象）。
+    let pick_with_rescue = |normal: Option<FareBody>,
+                            try_kv_chain: &dyn Fn(bool) -> Option<FareBody>|
+     -> Option<FareBody> {
+        let normal = normal?;
+        if !crate::flags::flags().rescue_compare
+            || !crate::flags::flags().final_rescue
+        {
+            return Some(normal);
+        }
+        match try_kv_chain(true) {
+            Some(rescue)
+                if fare_key_select(
+                    &rescue.fares,
+                    rescue.distance_km.unwrap_or(f64::INFINITY),
+                ) < fare_key_select(
+                    &normal.fares,
+                    normal.distance_km.unwrap_or(f64::INFINITY),
+                ) =>
+            {
+                trace_stage("stage_rescue_compare", Some(&rescue.fares), rescue.distance_km);
+                Some(rescue)
+            }
+            _ => Some(normal),
+        }
+    };
+
     // 3. グラフ計算 → 2.6 → 2.7 → 2.8
     if graph.is_some() {
         let _t = std::time::Instant::now();
@@ -6666,10 +6805,14 @@ fn get_fare_inner(
                 });
             }
         }
-        if let Some(body) = pick_normal_stages(&try_composition, &try_kv_chain) {
+        if let Some(body) = pick_with_rescue(
+            pick_normal_stages(&try_composition, &try_kv_chain),
+            &try_kv_chain,
+        ) {
             return FareResult::Ok(body);
         }
-        // 救済（banned再試行）は通常探索が全て無回答のときだけ。
+        // 救済（banned再試行）は通常探索が全て無回答のときだけ
+        // （rescue_compare 時は通常段回答との比較にも使う、上記）。
         if crate::flags::flags().final_rescue {
             if let Some(body) = try_kv_chain(true) {
                 return FareResult::Ok(body);
@@ -6677,7 +6820,10 @@ fn get_fare_inner(
         }
         return FareResult::Err("no_route_in_graph".to_string());
     }
-    if let Some(body) = pick_normal_stages(&try_composition, &try_kv_chain) {
+    if let Some(body) = pick_with_rescue(
+        pick_normal_stages(&try_composition, &try_kv_chain),
+        &try_kv_chain,
+    ) {
         return FareResult::Ok(body);
     }
     if crate::flags::flags().final_rescue {
@@ -6818,6 +6964,37 @@ fn get_fare_checked(store: &Store, graph: Option<&Graph>, from: &str, to: &str, 
         }
     }
     let _ = base_retryable;
+    // detour_guard_revived: 弱スキャン連続限定で復活した候補
+    // （revived_by_weakscan）に限り、回答距離が直線距離の2倍
+    // 以上かつ差50km以上の大回りは無回答にする。基準は
+    // guard_and_classify の検証値（新規32件中この基準該当は
+    // 大回り4件のみ、比3.77倍以上）。一般候補に使うと既存合法
+    // 回答が落ちる（D legal 71件該当）ため、適用範囲を復活
+    // 候補に絞る。候補段階ではなく最終回答で落とすため、
+    // 次善候補の探索はしない（無回答化）。
+    if depth == 0 && crate::flags::flags().detour_guard_revived {
+        if let FareResult::Ok(body) = &base {
+            let straight = straight_dist_km(store, from, to);
+            let dist = body.distance_km.unwrap_or(0.0);
+            if straight > 0.0
+                && dist >= straight * 2.0
+                && dist - straight >= 50.0
+                && revived_by_weakscan(
+                    store,
+                    graph,
+                    from,
+                    to,
+                    &body
+                        .passed
+                        .iter()
+                        .map(|(id, _)| id.clone())
+                        .collect::<Vec<_>>(),
+                )
+            {
+                base = FareResult::Err("no_route_in_graph".to_string());
+            }
+        }
+    }
     // C版: 国道7号合成候補（クロード案）。本線プールはBそのまま
     // （上の base）で、国道7号はグラフ辺にせず「発地→鶴岡IC＋
     // 国道7号3.9km/0円＋鶴岡西IC→着地」と逆方向の合成候補を

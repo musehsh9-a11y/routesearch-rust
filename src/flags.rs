@@ -54,6 +54,21 @@
 //     compose/kv_chain のモード間・段間の最初勝ちをやめ、
 //     fare_key（通常→ETC→距離、nullはINF）で比較して選ぶ。
 //     all= の対象外。
+//   slot_null_avoid 既定 OFF
+//     選択キーで深夜・休日枠の null を劣後させる対処（測定用）。
+//     主スロットは1,000円帯（切り上げ）で比べ、帯内では
+//     深夜・休日 null 数が少ない候補を優先し、その後に主スロット
+//     実額・次スロット・距離で比べる。主スロット優先は維持し、
+//     帯を跨ぐ主スロット差では null 回避を優先しない。all= 対象外。
+//   rescue_compare 既定 OFF
+//     通常段に回答があっても救済段（banned再試行 kv_chain）の
+//     候補を生成し、通常段回答と比較して選ぶ対処（測定用）。
+//     再試行上限6回は不変。all= の対象外。
+//   detour_guard_revived 既定 OFF
+//     弱スキャン連続限定で復活した候補（端点判定が連続限定では
+//     Unknown、全経路走査では Violation）に限り、回答距離が
+//     直線距離の2倍以上かつ差50km以上なら無回答にする対処
+//     （測定用）。一般候補には適用しない。all= の対象外。
 //   lawler          既定 ON
 //     Yen法の Lawler 改良（6844d73、spur開始位置の繰上げ）。
 //     OFF: 古典的 Yen（毎回 spur を先頭から）。
@@ -78,6 +93,9 @@ pub struct Flags {
     pub weakscan_contiguous: bool,
     pub candidate_pool_fix: bool,
     pub normal_pool_fix: bool,
+    pub slot_null_avoid: bool,
+    pub rescue_compare: bool,
+    pub detour_guard_revived: bool,
 }
 
 impl Default for Flags {
@@ -96,12 +114,15 @@ impl Default for Flags {
             // 候補生成側対処（測定用、既定OFF）。
             candidate_pool_fix: false,
             normal_pool_fix: false,
+            slot_null_avoid: false,
+            rescue_compare: false,
+            detour_guard_revived: false,
         }
     }
 }
 
 /// (名前, 環境変数名) の一覧。summary の並びもこの順。
-pub const FLAG_NAMES: [(&str, &str); 10] = [
+pub const FLAG_NAMES: [(&str, &str); 13] = [
     ("etc_priority", "RSFARE_FLAG_ETC_PRIORITY"),
     ("dir_verdict", "RSFARE_FLAG_DIR_VERDICT"),
     ("structural_guard", "RSFARE_FLAG_STRUCTURAL_GUARD"),
@@ -112,6 +133,9 @@ pub const FLAG_NAMES: [(&str, &str); 10] = [
     ("weakscan_contiguous", "RSFARE_FLAG_WEAKSCAN_CONTIGUOUS"),
     ("candidate_pool_fix", "RSFARE_FLAG_CANDIDATE_POOL_FIX"),
     ("normal_pool_fix", "RSFARE_FLAG_NORMAL_POOL_FIX"),
+    ("slot_null_avoid", "RSFARE_FLAG_SLOT_NULL_AVOID"),
+    ("rescue_compare", "RSFARE_FLAG_RESCUE_COMPARE"),
+    ("detour_guard_revived", "RSFARE_FLAG_DETOUR_GUARD_REVIVED"),
 ];
 
 impl Flags {
@@ -127,6 +151,9 @@ impl Flags {
             "weakscan_contiguous" => self.weakscan_contiguous = value,
             "candidate_pool_fix" => self.candidate_pool_fix = value,
             "normal_pool_fix" => self.normal_pool_fix = value,
+            "slot_null_avoid" => self.slot_null_avoid = value,
+            "rescue_compare" => self.rescue_compare = value,
+            "detour_guard_revived" => self.detour_guard_revived = value,
             "all" => {
                 self.etc_priority = value;
                 self.dir_verdict = value;
@@ -153,6 +180,9 @@ impl Flags {
             "weakscan_contiguous" => self.weakscan_contiguous,
             "candidate_pool_fix" => self.candidate_pool_fix,
             "normal_pool_fix" => self.normal_pool_fix,
+            "slot_null_avoid" => self.slot_null_avoid,
+            "rescue_compare" => self.rescue_compare,
+            "detour_guard_revived" => self.detour_guard_revived,
             _ => unreachable!("FLAG_NAMES 以外: {name}"),
         }
     }
@@ -242,6 +272,9 @@ mod tests {
         assert!(f.weakscan_contiguous);
         assert!(!f.candidate_pool_fix);
         assert!(!f.normal_pool_fix);
+        assert!(!f.slot_null_avoid);
+        assert!(!f.rescue_compare);
+        assert!(!f.detour_guard_revived);
     }
 
     #[test]
@@ -254,7 +287,7 @@ mod tests {
         assert!(!f.lawler);
         assert_eq!(
             f.summary(),
-            "etc_priority=0,dir_verdict=1,structural_guard=0,route_positions=0,final_rescue=0,physical_check=0,lawler=0,weakscan_contiguous=1,candidate_pool_fix=0,normal_pool_fix=0"
+            "etc_priority=0,dir_verdict=1,structural_guard=0,route_positions=0,final_rescue=0,physical_check=0,lawler=0,weakscan_contiguous=1,candidate_pool_fix=0,normal_pool_fix=0,slot_null_avoid=0,rescue_compare=0,detour_guard_revived=0"
         );
     }
 
