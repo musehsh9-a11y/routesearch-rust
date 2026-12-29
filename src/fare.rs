@@ -1266,10 +1266,11 @@ fn revived_by_weakscan(
     from: &str,
     to: &str,
     path: &[String],
+    vc: Option<VehicleClass>,
 ) -> bool {
     let entry_revived = match node_meta(store, from).and_then(|m| m.entry_dir) {
         Some(dir) => {
-            entry_verdict(store, graph, from, path, Some(to)) == DirVerdict::Unknown
+            entry_verdict(store, graph, from, path, Some(to), vc) == DirVerdict::Unknown
                 && full_weak_sign(store, from, path, true)
                     .map(|sign| sign as f64 != dir)
                     .unwrap_or(false)
@@ -1278,7 +1279,7 @@ fn revived_by_weakscan(
     };
     let exit_revived = match node_meta(store, to).and_then(|m| m.exit_dir) {
         Some(dir) => {
-            exit_verdict(store, graph, to, path, Some(from)) == DirVerdict::Unknown
+            exit_verdict(store, graph, to, path, Some(from), vc) == DirVerdict::Unknown
                 && full_weak_sign(store, to, path, false)
                     .map(|sign| sign as f64 != dir)
                     .unwrap_or(false)
@@ -1296,6 +1297,7 @@ fn is_revived_detour(
     from: &str,
     to: &str,
     body: &FareBody,
+    vc: Option<VehicleClass>,
 ) -> bool {
     if !crate::flags::flags().detour_guard_revived {
         return false;
@@ -1315,6 +1317,7 @@ fn is_revived_detour(
                 .iter()
                 .map(|(id, _)| id.clone())
                 .collect::<Vec<_>>(),
+            vc,
         )
 }
 
@@ -7129,7 +7132,7 @@ fn get_fare_inner(
         // は従来どおり選び、最終ガードで無回答にする。
         let has_alternative = cands.iter().any(|(_, c)| {
             c.as_ref()
-                .map(|b| !is_revived_detour(store, graph, from, to, b))
+                .map(|b| !is_revived_detour(store, graph, from, to, b, Some(vc)))
                 .unwrap_or(false)
         });
         let mut best: Option<FareBody> = None;
@@ -7137,7 +7140,7 @@ fn get_fare_inner(
             if has_alternative
                 && cand
                     .as_ref()
-                    .map(|b| is_revived_detour(store, graph, from, to, b))
+                    .map(|b| is_revived_detour(store, graph, from, to, b, Some(vc)))
                     .unwrap_or(false)
             {
                 continue;
@@ -7175,7 +7178,7 @@ fn get_fare_inner(
         }
         match try_kv_chain(true) {
             Some(rescue)
-                if !is_revived_detour(store, graph, from, to, &rescue)
+                if !is_revived_detour(store, graph, from, to, &rescue, Some(vc))
                     && fare_key_select(
                     &rescue.fares,
                     rescue.distance_km.unwrap_or(f64::INFINITY),
@@ -7420,6 +7423,7 @@ fn get_fare_checked(store: &Store, graph: Option<&Graph>, from: &str, to: &str, 
                         .iter()
                         .map(|(id, _)| id.clone())
                         .collect::<Vec<_>>(),
+                    Some(vc),
                 )
             {
                 base = FareResult::Err("no_route_in_graph".to_string());
