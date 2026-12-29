@@ -5285,7 +5285,7 @@ fn kv_chain_run(
         pair_net_of_kv,
         extra_key,
     );
-    let final_key = tree.first_pop.get(to)?.clone();
+    let final_key = *tree.first_pop.get(&kv_intern_node(to))?;
     let (result, ban_edge) = kv_price_path(
         store,
         graph,
@@ -5358,10 +5358,11 @@ fn kv_chain_run(
             portal_adj,
             flat_members,
             pair_net_of_kv,
+            extra_key,
             &banned,
         );
-        let final_key = match tree.first_pop.get(to) {
-            Some(k) => k.clone(),
+        let final_key = match tree.first_pop.get(&kv_intern_node(to)) {
+            Some(&k) => k,
             None => break,
         };
         // banned 再試行候補には構造規則Aを常時適用する。
@@ -5397,11 +5398,605 @@ fn kv_chain_run(
     best_rescue
 }
 
+// ===== kv 探索の高速化（等価性保存、2026-12-30） =====
+//
+// 背景: candidate_pool_fix × normal_pool_fix × rescue_compare の
+// 相互作用で、救済段が「通常回答があっても 4 組（モード×b'）全て
+// 実行し、各組で初期候補が通っても最終 leg 遷移を ban して最大
+// 6 回の banned 再探索で候補収集する」形になり、banned 再探索
+// （キャッシュ木を使わない都度 Dijkstra）が支配的になった
+// （STN-062 宛先0..8: kv_chain 99%、kv_relax 1.13億回）。
+//
+// ここでの最適化は探索の意味論を一切変えない:
+//   - 緩和の適用順（ポータル→定額→グラフ→KV、各隣接リスト内順序）
+//   - pops / relaxations のカウントと MAX_POPS / MAX_RELAX の
+//     打ち切り位置（上限が答えに効くため、カウント自体が意味論）
+//   - 改善判定（nd < dist - 1e-9）、heap の push/pop 順序と
+//     同点処理（tie_rescue 時のノード・状態文字列比較含む）
+//   - entry 生成順（eid）、first_pop、prev の付け方
+// を全て従来と同一に保ち、1 緩和あたりの文字列処理
+// （banned の format! 照合、チェーン状態文字列の生成・intern、
+// pair_net 引き、方向判定の再計算）と探索終了時の文字列
+// マップ再構築だけを消す。隣接は決定的関数の結果を
+// スレッドローカルにキャッシュし（キーに statics/graph/ctx を
+// 含め、別データ・別 pair_net 文脈と混線しない）、状態遷移は
+// 状態分解形と effective 表で直接計算する。
+// 料金上限による枝刈りは入れない: proxy 距離は実料金の下界では
+// ない（逓減・税・定額・公表ペア料金で実料金が proxy を下回る）
+// ため、現行候補や通常段回答を上回れないことの証明ができない。
+use std::cell::RefCell;
+use std::rc::Rc;
+
+thread_local! {
+    /// ノードID文字列の intern（id は文字列の同一性だけを表し、
+    /// 採番順は答えに影響しない。隣接キャッシュが id を保持する
+    /// ためリセットしない。 distinct 数はデータのノード数程度）。
+    static KV_NODE_INTERN: RefCell<(Vec<Rc<str>>, HashMap<String, u32, FxBuildHasher>)> =
+        RefCell::new((Vec::new(), HashMap::default()));
+    /// チェーン状態文字列の intern。id 0 は常に ""。
+    /// 探索中はリセットせず、探索開始時に上限超過なら分解形・
+    /// 構築キャッシュと共に作り直す（キャッシュ木の entry.state は
+    /// 探索後に参照されないため、作り直しは答えに影響しない）。
+    static KV_STATE_INTERN: RefCell<(Vec<Rc<str>>, HashMap<String, u32, FxBuildHasher>)> =
+        RefCell::new((vec![Rc::from("")], HashMap::default()));
+    /// pair_net 文脈（included_nets の構成）の intern。
+    /// pair_net_of_kv は (statics, graph 有無, included_nets 構成)
+    /// で決まるため、この id で隣接・遷移キャッシュを分ける。
+    static KV_CTX_INTERN: RefCell<HashMap<(u64, Option<u64>, String), u32, FxBuildHasher>> =
+        RefCell::new(HashMap::default());
+    static KV_PORTAL_ADJ: RefCell<HashMap<(u64, u32), Rc<[u32]>, FxBuildHasher>> =
+        RefCell::new(HashMap::default());
+    static KV_FLAT_ADJ: RefCell<HashMap<(u64, u32, u8), Option<(f64, Rc<[u32]>)>, FxBuildHasher>> =
+        RefCell::new(HashMap::default());
+    static KV_GRAPH_ADJ: RefCell<HashMap<(u64, u32, u8, bool), Rc<[(u32, f64)]>, FxBuildHasher>> =
+        RefCell::new(HashMap::default());
+    static KV_KV_ADJ: RefCell<HashMap<(u64, u32, u32, u8, u8), Rc<[KvAdjEntry]>, FxBuildHasher>> =
+        RefCell::new(HashMap::default());
+    static KV_KV_ADJ_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// ネットワーク名の intern（pair_net / 状態内 net / used 集合）。
+    static KV_NET_INTERN: RefCell<(Vec<Rc<str>>, HashMap<String, u32, FxBuildHasher>)> =
+        RefCell::new((Vec::new(), HashMap::default()));
+    /// used_csv（使用済みネット集合）の intern。id 0 は空集合。
+    /// 集合の実体（net id 列）も併せて保持する。
+    static KV_USED_INTERN: RefCell<(Vec<Rc<str>>, Vec<Rc<[u32]>>, HashMap<String, u32, FxBuildHasher>)> =
+        RefCell::new((vec![Rc::from("")], vec![Rc::from([] as [u32; 0])], HashMap::default()));
+    /// 状態 id -> (net, start ノード, used) の分解形。
+    /// 状態文字列の parse 結果で、遷移の直接計算に使う。
+    static KV_STATE_INFO: RefCell<Vec<(Option<u32>, u32, u32)>> =
+        RefCell::new(vec![(None, 0, 0)]);
+    static KV_USED_INSERT: RefCell<HashMap<(u32, u32), u32, FxBuildHasher>> =
+        RefCell::new(HashMap::default());
+    static KV_STATE_CONSTRUCT: RefCell<HashMap<(Option<u32>, u32, u32), u32, FxBuildHasher>> =
+        RefCell::new(HashMap::default());
+    /// 以下は現在の statics 専用スロット（statics が変わったら
+    /// 探索開始時に作り直す。単一 Store の事前計算では不変）。
+    static KV_FAST_STATICS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// net id -> ノード id 別の effective_node（-1 = None）。
+    static KV_EFF_TABLES: RefCell<Vec<Option<Vec<i32>>>> = RefCell::new(Vec::new());
+    /// net_node_sets のキー順（fallback net 探索の順序）。
+    static KV_NET_ORDER: RefCell<Option<Vec<u32>>> = RefCell::new(None);
+    /// (u, v) -> pair_net が無い場合の fallback net。
+    static KV_FALLBACK_NET: RefCell<HashMap<(u32, u32), Option<u32>, FxBuildHasher>> =
+        RefCell::new(HashMap::default());
+    /// (start, ev, vc) -> kv_state_next の直接ペア確認結果。
+    static KV_DIRECT_OK: RefCell<HashMap<(u32, u32, u8), bool, FxBuildHasher>> =
+        RefCell::new(HashMap::default());
+    /// 状態 id -> start の region が P:{net} か（-1 未判定）。
+    static KV_START_REGION_P: RefCell<Vec<i8>> = RefCell::new(Vec::new());
+    // 診断カウンタ: [portal_iter, flat_iter, graph_iter, kv_iter]
+    static KV_DIAG: std::cell::Cell<[u64; 4]> = const { std::cell::Cell::new([0; 4]) };
+}
+
+fn kv_intern_node(s: &str) -> u32 {
+    KV_NODE_INTERN.with(|c| {
+        let (table, map) = &mut *c.borrow_mut();
+        if let Some(&id) = map.get(s) {
+            return id;
+        }
+        let id = table.len() as u32;
+        table.push(Rc::from(s));
+        map.insert(s.to_string(), id);
+        id
+    })
+}
+
+fn kv_node_str(id: u32) -> Rc<str> {
+    KV_NODE_INTERN.with(|c| c.borrow().0[id as usize].clone())
+}
+
+fn kv_intern_state(s: &str) -> u32 {
+    if s.is_empty() {
+        return 0;
+    }
+    let id = KV_STATE_INTERN.with(|c| {
+        let (table, map) = &mut *c.borrow_mut();
+        if let Some(&id) = map.get(s) {
+            return id;
+        }
+        let id = table.len() as u32;
+        table.push(Rc::from(s));
+        map.insert(s.to_string(), id);
+        id
+    });
+    // 分解形を記録する（状態文字列は format_state_b の正規形のみ）。
+    let known = KV_STATE_INFO.with(|c| (id as usize) < c.borrow().len());
+    if !known {
+        let parsed = parse_state_b(s);
+        let info = (
+            parsed.net.map(kv_intern_net),
+            kv_intern_node(parsed.start),
+            kv_intern_used(parsed.used_csv),
+        );
+        KV_STATE_INFO.with(|c| {
+            let mut infos = c.borrow_mut();
+            debug_assert_eq!(infos.len(), id as usize);
+            infos.push(info);
+        });
+    }
+    id
+}
+
+fn kv_intern_net(s: &str) -> u32 {
+    KV_NET_INTERN.with(|c| {
+        let (table, map) = &mut *c.borrow_mut();
+        if let Some(&id) = map.get(s) {
+            return id;
+        }
+        let id = table.len() as u32;
+        table.push(Rc::from(s));
+        map.insert(s.to_string(), id);
+        id
+    })
+}
+
+fn kv_net_str(id: u32) -> Rc<str> {
+    KV_NET_INTERN.with(|c| c.borrow().0[id as usize].clone())
+}
+
+fn kv_intern_used(csv: &str) -> u32 {
+    if csv.is_empty() {
+        return 0;
+    }
+    KV_USED_INTERN.with(|c| {
+        let (table, sets, map) = &mut *c.borrow_mut();
+        if let Some(&id) = map.get(csv) {
+            return id;
+        }
+        let id = table.len() as u32;
+        table.push(Rc::from(csv));
+        sets.push(csv.split(',').map(kv_intern_net).collect());
+        map.insert(csv.to_string(), id);
+        id
+    })
+}
+
+fn kv_used_str(id: u32) -> Rc<str> {
+    KV_USED_INTERN.with(|c| c.borrow().0[id as usize].clone())
+}
+
+fn kv_used_contains(used: u32, net: u32) -> bool {
+    KV_USED_INTERN.with(|c| c.borrow().1[used as usize].contains(&net))
+}
+
+/// used_insert_csv の id 版（決定的関数のキャッシュ）。
+fn kv_used_insert(used: u32, net: u32) -> u32 {
+    if kv_used_contains(used, net) {
+        return used;
+    }
+    if let Some(hit) = KV_USED_INSERT.with(|c| c.borrow().get(&(used, net)).copied()) {
+        return hit;
+    }
+    let csv = used_insert_csv(&kv_used_str(used), &kv_net_str(net));
+    let id = kv_intern_used(&csv);
+    KV_USED_INSERT.with(|c| {
+        c.borrow_mut().insert((used, net), id);
+    });
+    id
+}
+
+/// (net, start, used) から状態 id を作る。net=None の場合は
+/// format_state_b と同様に start を無視する（正規化）。
+fn kv_construct_state(net: Option<u32>, start: u32, used: u32) -> u32 {
+    let key = (net, if net.is_some() { start } else { 0 }, used);
+    if let Some(hit) = KV_STATE_CONSTRUCT.with(|c| c.borrow().get(&key).copied()) {
+        return hit;
+    }
+    let text = format_state_b(
+        net.map(|n| kv_net_str(n)).as_deref(),
+        &kv_node_str(key.1),
+        &kv_used_str(used),
+    );
+    let id = kv_intern_state(&text);
+    KV_STATE_CONSTRUCT.with(|c| {
+        c.borrow_mut().insert(key, id);
+    });
+    id
+}
+
+fn kv_state_info(id: u32) -> (Option<u32>, u32, u32) {
+    KV_STATE_INFO.with(|c| c.borrow()[id as usize])
+}
+
+/// effective_node(node, net) の表引き版。現在の statics スロット
+/// 専用で、表は net ごとに遅延構築し、ノード intern の増加に
+/// 合わせて末尾を伸ばす。
+fn kv_eff(store: &Store, node: u32, net: u32) -> Option<u32> {
+    KV_EFF_TABLES.with(|c| {
+        let mut tables = c.borrow_mut();
+        if tables.len() <= net as usize {
+            tables.resize_with(net as usize + 1, || None);
+        }
+        if tables[net as usize].is_none() {
+            tables[net as usize] = Some(Vec::new());
+        }
+        let table = tables[net as usize].as_mut().unwrap();
+        if (node as usize) >= table.len() {
+            let net_str = kv_net_str(net);
+            for id in table.len() as u32..=node {
+                let eff = store
+                    .statics
+                    .effective_node(&kv_node_str(id), &net_str)
+                    .map(|s| kv_intern_node(&s) as i32)
+                    .unwrap_or(-1);
+                table.push(eff);
+            }
+        }
+        let v = table[node as usize];
+        if v >= 0 {
+            Some(v as u32)
+        } else {
+            None
+        }
+    })
+}
+
+/// pair_net が無い KV 辺の fallback net（kv_state_next の
+/// net_node_sets 走査と同一順序・同一条件）の事前計算。
+fn kv_fallback_net(store: &Store, u: u32, v: u32) -> Option<u32> {
+    if let Some(hit) = KV_FALLBACK_NET.with(|c| c.borrow().get(&(u, v)).copied()) {
+        return hit;
+    }
+    let order: Vec<u32> = KV_NET_ORDER.with(|c| {
+        let mut slot = c.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(
+                store
+                    .statics
+                    .net_node_sets
+                    .keys()
+                    .map(|k| kv_intern_net(k))
+                    .collect(),
+            );
+        }
+        slot.clone().unwrap()
+    });
+    let mut result = None;
+    for net in order {
+        if kv_eff(store, u, net).is_some() && kv_eff(store, v, net).is_some() {
+            result = Some(net);
+            break;
+        }
+    }
+    KV_FALLBACK_NET.with(|c| {
+        c.borrow_mut().insert((u, v), result);
+    });
+    result
+}
+
+/// kv_state_next の直接ペア確認（start -> ev の公表ペアが
+/// mirror でなく料金を持つか）のキャッシュ版。判定自体は
+/// 従来の outs 線形探索と同一。
+fn kv_direct_entry_ok(store: &Store, start: u32, ev: u32, vc: VehicleClass) -> bool {
+    let key = (start, ev, vc as u8);
+    if let Some(hit) = KV_DIRECT_OK.with(|c| c.borrow().get(&key).copied()) {
+        return hit;
+    }
+    let start_str = kv_node_str(start);
+    let ev_str = kv_node_str(ev);
+    let entry = store
+        .pairs
+        .outs_of(&start_str)
+        .and_then(|outs| outs.iter().find(|(to, _)| to == &*ev_str))
+        .and_then(|(_, classes)| classes[vc.idx()]);
+    let ok = matches!(entry, Some(e) if !e.mirror && (e.n.is_some() || e.e.is_some()));
+    KV_DIRECT_OK.with(|c| {
+        c.borrow_mut().insert(key, ok);
+    });
+    ok
+}
+
+/// 状態の start の region が P:{net} か（kv_state_next の
+/// 直接ペア確認の発動条件）のキャッシュ版。
+fn kv_start_region_is_p(
+    region_of: &IndexMap<String, String, FxBuildHasher>,
+    state: u32,
+    start: u32,
+    net: u32,
+) -> bool {
+    let cached = KV_START_REGION_P.with(|c| {
+        let table = c.borrow();
+        table.get(state as usize).copied().unwrap_or(-1)
+    });
+    if cached >= 0 {
+        return cached == 1;
+    }
+    let start_str = kv_node_str(start);
+    let net_str = kv_net_str(net);
+    let is_p = matches!(
+        region_of.get(&*start_str),
+        Some(r) if r.len() == net_str.len() + 2 && r.starts_with("P:") && &r[2..] == &*net_str
+    );
+    KV_START_REGION_P.with(|c| {
+        let mut table = c.borrow_mut();
+        if table.len() <= state as usize {
+            table.resize(state as usize + 1, -1);
+        }
+        table[state as usize] = is_p as i8;
+    });
+    is_p
+}
+
+fn kv_state_str(id: u32) -> Rc<str> {
+    KV_STATE_INTERN.with(|c| c.borrow().0[id as usize].clone())
+}
+
+fn kv_ctx_id(statics_id: u64, graph_id: Option<u64>, extra_key: &str) -> u32 {
+    KV_CTX_INTERN.with(|c| {
+        let mut map = c.borrow_mut();
+        let key = (statics_id, graph_id, extra_key.to_string());
+        if let Some(&id) = map.get(&key) {
+            return id;
+        }
+        let id = map.len() as u32 + 1;
+        map.insert(key, id);
+        id
+    })
+}
+
+/// キャッシュ肥大時の作り直し（探索開始時のみ呼ぶ）。
+/// いずれも決定的関数の再計算で同一結果になるため答え不変。
+fn kv_reset_caches_if_large(statics_id: u64) {
+    if KV_FAST_STATICS.with(|c| c.get()) != statics_id {
+        // 別データの探索。statics 依存の表を作り直す。
+        KV_FAST_STATICS.with(|c| c.set(statics_id));
+        KV_EFF_TABLES.with(|c| c.borrow_mut().clear());
+        KV_NET_ORDER.with(|c| *c.borrow_mut() = None);
+        KV_FALLBACK_NET.with(|c| c.borrow_mut().clear());
+        KV_DIRECT_OK.with(|c| c.borrow_mut().clear());
+        KV_START_REGION_P.with(|c| c.borrow_mut().clear());
+    }
+    let state_len = KV_STATE_INTERN.with(|c| c.borrow().0.len());
+    if state_len > 1_000_000 {
+        KV_STATE_INTERN.with(|c| {
+            let (table, map) = &mut *c.borrow_mut();
+            table.clear();
+            table.push(Rc::from(""));
+            map.clear();
+        });
+        KV_STATE_INFO.with(|c| {
+            let mut infos = c.borrow_mut();
+            infos.clear();
+            infos.push((None, 0, 0));
+        });
+        KV_STATE_CONSTRUCT.with(|c| c.borrow_mut().clear());
+        KV_START_REGION_P.with(|c| c.borrow_mut().clear());
+    }
+    if KV_KV_ADJ_ENTRIES.with(|c| c.get()) > 8_000_000 {
+        KV_KV_ADJ.with(|c| c.borrow_mut().clear());
+        KV_KV_ADJ_ENTRIES.with(|c| c.set(0));
+    }
+}
+
+fn kv_cache_stats() -> String {
+    format!(
+        "kv_cache: nodes={} states={} ctx={} portal_adj={} flat_adj={} graph_adj={} kv_adj={}({} entries) nets={} used={} eff_tables={} fallback={} direct_ok={}",
+        KV_NODE_INTERN.with(|c| c.borrow().0.len()),
+        KV_STATE_INTERN.with(|c| c.borrow().0.len()),
+        KV_CTX_INTERN.with(|c| c.borrow().len()),
+        KV_PORTAL_ADJ.with(|c| c.borrow().len()),
+        KV_FLAT_ADJ.with(|c| c.borrow().len()),
+        KV_GRAPH_ADJ.with(|c| c.borrow().len()),
+        KV_KV_ADJ.with(|c| c.borrow().len()),
+        KV_KV_ADJ_ENTRIES.with(|c| c.get()),
+        KV_NET_INTERN.with(|c| c.borrow().0.len()),
+        KV_USED_INTERN.with(|c| c.borrow().0.len()),
+        KV_EFF_TABLES.with(|c| c.borrow().iter().filter(|t| t.is_some()).count()),
+        KV_FALLBACK_NET.with(|c| c.borrow().len()),
+        KV_DIRECT_OK.with(|c| c.borrow().len()),
+    ) + &format!(" diag={:?}", KV_DIAG.with(|c| c.get()))
+}
+
+struct KvAdjEntry {
+    v: u32,
+    w: f64,
+    /// kv_state_next が使うネット: pair_net_of_kv(u, v) があれば
+    /// それ、無ければ fallback net 探索の結果。どちらも
+    /// (ctx, u, v) で決まるため隣接構築時に確定させる。
+    kv_net: Option<u32>,
+}
+
+fn kv_portal_adj(
+    statics_id: u64,
+    u_id: u32,
+    u: &str,
+    portal_adj: &IndexMap<String, Vec<String>, FxBuildHasher>,
+) -> Rc<[u32]> {
+    let key = (statics_id, u_id);
+    if let Some(hit) = KV_PORTAL_ADJ.with(|c| c.borrow().get(&key).cloned()) {
+        return hit;
+    }
+    let adj: Rc<[u32]> = match portal_adj.get(u) {
+        Some(peers) => peers.iter().map(|v| kv_intern_node(v)).collect(),
+        None => Rc::from([] as [u32; 0]),
+    };
+    KV_PORTAL_ADJ.with(|c| {
+        c.borrow_mut().insert(key, adj.clone());
+    });
+    adj
+}
+
+fn kv_flat_adj(
+    store: &Store,
+    statics_id: u64,
+    u_id: u32,
+    u: &str,
+    vc: VehicleClass,
+    flat_members: &IndexMap<String, Vec<String>, FxBuildHasher>,
+) -> Option<(f64, Rc<[u32]>)> {
+    let key = (statics_id, u_id, vc as u8);
+    if let Some(hit) = KV_FLAT_ADJ.with(|c| c.borrow().get(&key).cloned()) {
+        return hit;
+    }
+    // 従来の条件分岐と同一: fixed があり、u の定額ネットと
+    // その料金（車種別）とメンバー列が全て揃う場合のみ緩和する。
+    let adj = (|| {
+        let fixed = store.meta.fixed.as_ref()?;
+        let net_u = fixed.node_network.get(u)?;
+        let fare = fixed.networks.get(net_u).and_then(|n| n.fares[vc.idx()])?;
+        let members = flat_members.get(net_u)?;
+        let ids: Rc<[u32]> = members.iter().map(|v| kv_intern_node(v)).collect();
+        Some((fare, ids))
+    })();
+    KV_FLAT_ADJ.with(|c| {
+        c.borrow_mut().insert(key, adj.clone());
+    });
+    adj
+}
+
+fn kv_graph_adj(graph: &Graph, u_id: u32, u: &str, vc: VehicleClass) -> Rc<[(u32, f64)]> {
+    // proxy 重みは etc_priority フラグで変わるためキーに含める。
+    let key = (graph.graph_id(), u_id, vc as u8, etc_priority());
+    if let Some(hit) = KV_GRAPH_ADJ.with(|c| c.borrow().get(&key).cloned()) {
+        return hit;
+    }
+    let adj: Rc<[(u32, f64)]> = match graph.adj.get(u) {
+        Some(entries) => entries
+            .iter()
+            .map(|e| (kv_intern_node(&e.to), proxy_edge_weight(e, vc)))
+            .collect(),
+        None => Rc::from([] as [(u32, f64); 0]),
+    };
+    KV_GRAPH_ADJ.with(|c| {
+        c.borrow_mut().insert(key, adj.clone());
+    });
+    adj
+}
+
+#[allow(clippy::too_many_arguments)]
+fn kv_kv_adj(
+    store: &Store,
+    statics_id: u64,
+    ctx_id: u32,
+    u_id: u32,
+    u: &str,
+    vc: VehicleClass,
+    mode: ComposeMode,
+    pair_net_of_kv: &dyn Fn(&str, &str) -> Option<String>,
+) -> Rc<[KvAdjEntry]> {
+    let key = (statics_id, ctx_id, u_id, vc as u8, mode as u8);
+    if let Some(hit) = KV_KV_ADJ.with(|c| c.borrow().get(&key).cloned()) {
+        return hit;
+    }
+    // 従来の KV ループの棄却条件（mirror / 料金なし / モード料金
+    // なし）を構築時に適用する。棄却されていた反復は緩和カウント
+    // に入らなかったため、事前除去してもカウントは不変。
+    let mut entries: Vec<KvAdjEntry> = Vec::new();
+    if let Some(outs) = store.pairs.outs_of(u) {
+        for (v, classes) in outs {
+            let entry = match classes[vc.idx()] {
+                Some(e) => e,
+                None => continue,
+            };
+            if entry.mirror || (entry.n.is_none() && entry.e.is_none()) {
+                continue;
+            }
+            let c = if mode == ComposeMode::Etc { entry.e } else { entry.n };
+            let c = match c {
+                Some(c) => c,
+                None => continue,
+            };
+            let v_id = kv_intern_node(v);
+            let kv_net = match pair_net_of_kv(u, v) {
+                Some(net) => Some(kv_intern_net(&net)),
+                None => kv_fallback_net(store, u_id, v_id),
+            };
+            entries.push(KvAdjEntry {
+                v: v_id,
+                w: c,
+                kv_net,
+            });
+        }
+    }
+    let adj: Rc<[KvAdjEntry]> = entries.into();
+    KV_KV_ADJ_ENTRIES.with(|c| c.set(c.get() + adj.len()));
+    KV_KV_ADJ.with(|c| {
+        c.borrow_mut().insert(key, adj.clone());
+    });
+    adj
+}
+
+/// banned 辺（`${kind}:${u}>${v}`）の事前解析形。
+/// wildcard_kv は "kv:*>v"（KV 到達全般の禁止）。
+struct BannedEdge {
+    kind: ChainKind,
+    u: u32,
+    v: u32,
+    wildcard_kv: bool,
+}
+
+/// 解析できない形（u/v に '>' を含む等）が混ざる場合は None を
+/// 返し、従来の format! 照合に落とす（答え不変の保険）。
+fn parse_banned(banned: &HashSet<String>) -> Option<Vec<BannedEdge>> {
+    let mut out = Vec::with_capacity(banned.len());
+    for b in banned {
+        let (kind_str, rest) = b.split_once(':')?;
+        let kind = match kind_str {
+            "kv" => ChainKind::Kv,
+            "portal" => ChainKind::Portal,
+            "flat" => ChainKind::Flat,
+            "graph" => ChainKind::Graph,
+            _ => return None,
+        };
+        let (u, v) = rest.split_once('>')?;
+        if v.contains('>') {
+            return None;
+        }
+        out.push(BannedEdge {
+            kind,
+            u: kv_intern_node(u),
+            v: kv_intern_node(v),
+            wildcard_kv: kind == ChainKind::Kv && u == "*",
+        });
+    }
+    Some(out)
+}
+
+/// 現在の pop 元 u に関係する banned（kind, v, 個別一致か, wildcard か）。
+fn relevant_banned(edges: &[BannedEdge], u_id: u32) -> Vec<(ChainKind, u32, bool, bool)> {
+    edges
+        .iter()
+        .filter(|e| e.u == u_id || e.wildcard_kv)
+        .map(|e| (e.kind, e.v, e.u == u_id, e.wildcard_kv))
+        .collect()
+}
+
+fn banned_hit(relevant: &[(ChainKind, u32, bool, bool)], kind: ChainKind, v: u32) -> bool {
+    relevant.iter().any(|&(ek, ev, specific, wildcard)| {
+        ev == v && ((specific && ek == kind) || (wildcard && kind == ChainKind::Kv))
+    })
+}
+
+struct KvEntry {
+    node: u32,
+    state: u32,
+    dist: f64,
+    prev: Option<(u32, ChainKind)>,
+}
+
 struct KvTree {
-    prev: HashMap<String, (String, ChainKind), FxBuildHasher>,
-    node_of: HashMap<String, String, FxBuildHasher>,
-    start_key: String,
-    first_pop: HashMap<String, String, FxBuildHasher>,
+    entries: Vec<KvEntry>,
+    /// ノード id -> そのノードが最初に pop された entry id。
+    first_pop: HashMap<u32, u32, FxBuildHasher>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5430,7 +6025,8 @@ fn kv_tree_cached(
         // peer そのものではなく区分をキーに入れる（宛先間で木を
         // 共有できる）。fallback=false では区分は常に 0。
         // graph_id は岩国辺を除いた変種グラフとの混線防止。
-        static KV_CACHE: RefCell<HashMap<(Option<u64>, String, u8, u8, bool, bool, u8, String), std::rc::Rc<KvTree>, FxBuildHasher>> =
+        // statics id は別データ（別 Store）との混線防止。
+        static KV_CACHE: RefCell<HashMap<(u64, Option<u64>, String, u8, u8, bool, bool, u8, String), std::rc::Rc<KvTree>, FxBuildHasher>> =
             RefCell::new(HashMap::default());
     }
     // 方向判定修正: 最初の一歩判定は fallback の有無によらず
@@ -5441,6 +6037,7 @@ fn kv_tree_cached(
         None => 0,
     };
     let key = (
+        store.statics.id,
         graph.map(|g| g.graph_id()),
         from.to_string(),
         vc as u8,
@@ -5467,6 +6064,7 @@ fn kv_tree_cached(
         portal_adj,
         flat_members,
         pair_net_of_kv,
+        extra_key,
         &HashSet::new(),
     ));
     KV_CACHE.with(|c| {
@@ -5483,6 +6081,293 @@ fn kv_tree_cached(
         cache.insert(key, tree.clone());
     });
     tree
+}
+
+/// kv_explore の作業状態。緩和適用は従来の apply_relax と同一順序・
+/// 同一判定で、文字列処理だけを id 照合とキャッシュに置き換える。
+struct KvExplore<'a> {
+    store: &'a Store,
+    graph: Option<&'a Graph>,
+    from: &'a str,
+    from_id: u32,
+    to_id: Option<u32>,
+    trip_to: Option<&'a str>,
+    vc: VehicleClass,
+    b_prime_aware: bool,
+    entry_peer: Option<&'a str>,
+    region_of: &'a IndexMap<String, String, FxBuildHasher>,
+    tie_active: bool,
+    // banned（解析形が取れない場合は legacy 文字列照合）
+    banned_parsed: Option<Vec<BannedEdge>>,
+    banned_legacy: &'a HashSet<String>,
+    banned_canon_parsed: Option<Vec<BannedEdge>>,
+    banned_canon_legacy: HashSet<String>,
+    twin_canon: Option<HashMap<u32, u32, FxBuildHasher>>,
+    twin_canon_str: Option<Rc<HashMap<String, String, FxBuildHasher>>>,
+    // 最初/最後の一歩判定（端点に方向制限がある場合のみ必要。
+    // 無い場合は entry_verdict/exit_verdict が常に Ok を返すため
+    // 判定自体を省略できる。判定結果は探索内キャッシュする）
+    entry_needed: bool,
+    exit_needed: bool,
+    entry_cache: HashMap<u32, bool, FxBuildHasher>,
+    exit_cache: HashMap<u32, bool, FxBuildHasher>,
+    entries: Vec<KvEntry>,
+    key_map: HashMap<(u32, u32), u32, FxBuildHasher>,
+    heap: Vec<(f64, u32)>,
+    relaxations: i64,
+    // 現在 pop 中の entry
+    cur_k: u32,
+    cur_d: f64,
+    cur_u: u32,
+    cur_state: u32,
+    cur_prev_node: Option<u32>,
+    relevant: Vec<(ChainKind, u32, bool, bool)>,
+    relevant_canon: Vec<(ChainKind, u32, bool, bool)>,
+    diag: [u64; 4],
+}
+
+impl<'a> KvExplore<'a> {
+    fn heap_less(&self, a: &(f64, u32), b: &(f64, u32)) -> bool {
+        if a.0 != b.0 {
+            return a.0 < b.0;
+        }
+        if !self.tie_active {
+            return false;
+        }
+        let ea = &self.entries[a.1 as usize];
+        let eb = &self.entries[b.1 as usize];
+        let na = kv_node_str(ea.node);
+        let nb = kv_node_str(eb.node);
+        if na != nb {
+            return na < nb;
+        }
+        // b' でない探索では同一ノードの entry は1つしか無いため、
+        // ここに来るのは同一 entry 同士（状態文字列も同一）か
+        // b' 探索のみ。従来の状態文字列比較と等価。
+        let sa = kv_state_str(ea.state);
+        let sb = kv_state_str(eb.state);
+        if sa != sb {
+            return sa < sb;
+        }
+        a.1 < b.1
+    }
+
+    fn heap_push(&mut self, d: f64, v: u32) {
+        self.heap.push((d, v));
+        let mut i = self.heap.len() - 1;
+        while i > 0 {
+            let p = (i - 1) >> 1;
+            if !self.heap_less(&self.heap[i].clone(), &self.heap[p].clone()) {
+                break;
+            }
+            self.heap.swap(p, i);
+            i = p;
+        }
+    }
+
+    /// b' 状態遷移（hop_state / flat_state / kv_state_next の
+    /// 直接計算版。判定・結果は文字列版と同一で、状態分解形と
+    /// effective 表で文字列処理を避ける）。None は kv_state_next
+    /// の棄却（緩和カウントに入らない）。b' でない場合は状態を
+    /// 持たない（従来も状態文字列はキー・判定に使われていなかった）。
+    fn transition(&mut self, kind: ChainKind, v: u32, kv_net: Option<u32>) -> Option<u32> {
+        if !self.b_prime_aware {
+            return Some(0);
+        }
+        let (net, start, used0) = kv_state_info(self.cur_state);
+        match kind {
+            // hop_state: 同一ネット内の移動は状態維持、それ以外は
+            // ネットを used に移して状態を閉じる。
+            ChainKind::Portal | ChainKind::Graph => match net {
+                None => Some(self.cur_state),
+                Some(net) => {
+                    let eu = kv_eff(self.store, self.cur_u, net);
+                    let ev = kv_eff(self.store, v, net);
+                    if eu.is_some() && eu == ev {
+                        Some(self.cur_state)
+                    } else {
+                        Some(kv_construct_state(None, 0, kv_used_insert(used0, net)))
+                    }
+                }
+            },
+            // flat_state: ネットを used に移して状態を閉じる。
+            ChainKind::Flat => match net {
+                None => Some(self.cur_state),
+                Some(net) => Some(kv_construct_state(None, 0, kv_used_insert(used0, net))),
+            },
+            // kv_state_next: 同一ネット内は状態維持（ただし
+            // start が P:net なら直接ペア確認を通らなければ棄却）、
+            // ネットを出る場合は used に移し、kv_net へ入る
+            // （used 済みネットへの再入は棄却）。
+            ChainKind::Kv => {
+                let mut used = used0;
+                if let Some(net) = net {
+                    let eu = kv_eff(self.store, self.cur_u, net);
+                    let ev = kv_eff(self.store, v, net);
+                    if let (Some(_), Some(ev_id)) = (eu, ev) {
+                        if kv_start_region_is_p(self.region_of, self.cur_state, start, net)
+                            && !kv_direct_entry_ok(self.store, start, ev_id, self.vc)
+                        {
+                            None
+                        } else {
+                            Some(self.cur_state)
+                        }
+                    } else {
+                        used = kv_used_insert(used, net);
+                        self.kv_transition_enter(kv_net, used)
+                    }
+                } else {
+                    self.kv_transition_enter(kv_net, used)
+                }
+            }
+        }
+    }
+
+    /// kv_state_next の後半: kv_net への進入判定。
+    fn kv_transition_enter(&mut self, kv_net: Option<u32>, used: u32) -> Option<u32> {
+        let net = match kv_net {
+            None => return Some(kv_construct_state(None, 0, used)),
+            Some(net) => net,
+        };
+        if kv_used_contains(used, net) {
+            return None;
+        }
+        match kv_eff(self.store, self.cur_u, net) {
+            None => Some(kv_construct_state(None, 0, used)),
+            Some(s0) => Some(kv_construct_state(Some(net), s0, used)),
+        }
+    }
+
+    fn apply(&mut self, v: u32, w: f64, kind: ChainKind, kv_net: Option<u32>) {
+        if self.cur_prev_node == Some(v) {
+            return;
+        }
+        // FIX69: 圧縮段で落ちた辺は再試行では使わない。
+        match &self.banned_parsed {
+            Some(_) => {
+                if banned_hit(&self.relevant, kind, v) {
+                    return;
+                }
+                if let Some(canon) = &self.twin_canon {
+                    let vc_id = canon.get(&v).copied().unwrap_or(v);
+                    if banned_hit(&self.relevant_canon, kind, vc_id) {
+                        return;
+                    }
+                }
+            }
+            None => {
+                // 解析できない banned 形のための従来照合。
+                if !self.banned_legacy.is_empty() {
+                    let u_str = kv_node_str(self.cur_u);
+                    let v_str = kv_node_str(v);
+                    if self
+                        .banned_legacy
+                        .contains(&format!("{}:{}>{}", kind.name(), u_str, v_str))
+                        || (kind == ChainKind::Kv
+                            && self.banned_legacy.contains(&format!("kv:*>{}", v_str)))
+                    {
+                        return;
+                    }
+                    if !self.banned_canon_legacy.is_empty() {
+                        let vc_str: Rc<str> = match &self.twin_canon_str {
+                            Some(canon) => canon
+                                .get(&*v_str)
+                                .map(|s| Rc::from(s.as_str()))
+                                .unwrap_or_else(|| v_str.clone()),
+                            None => v_str.clone(),
+                        };
+                        if self.banned_canon_legacy.contains(&format!(
+                            "{}:{}>{}",
+                            kind.name(),
+                            u_str,
+                            vc_str
+                        )) || (kind == ChainKind::Kv
+                            && self.banned_canon_legacy.contains(&format!("kv:*>{}", vc_str)))
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        // 最初の一歩（入口方向）と最後の一歩（出口方向）が
+        // 端点方向に反する遷移は使わない。
+        if self.entry_needed && self.cur_u == self.from_id {
+            let ok = match self.entry_cache.get(&v) {
+                Some(&ok) => ok,
+                None => {
+                    let v_str = kv_node_str(v);
+                    let step_path = [self.from.to_string(), v_str.to_string()];
+                    let ok = entry_verdict(
+                        self.store,
+                        self.graph,
+                        self.from,
+                        &step_path,
+                        self.entry_peer,
+                        Some(self.vc),
+                    ) != DirVerdict::Violation;
+                    self.entry_cache.insert(v, ok);
+                    ok
+                }
+            };
+            if !ok {
+                return;
+            }
+        }
+        if self.exit_needed && Some(v) == self.to_id {
+            let ok = match self.exit_cache.get(&self.cur_u) {
+                Some(&ok) => ok,
+                None => {
+                    let to = self.trip_to.unwrap();
+                    let u_str = kv_node_str(self.cur_u);
+                    let step_path = [u_str.to_string(), to.to_string()];
+                    let ok = exit_verdict(
+                        self.store,
+                        self.graph,
+                        to,
+                        &step_path,
+                        Some(self.from),
+                        Some(self.vc),
+                    ) != DirVerdict::Violation;
+                    self.exit_cache.insert(self.cur_u, ok);
+                    ok
+                }
+            };
+            if !ok {
+                return;
+            }
+        }
+        // b' の kv 遷移棄却は緩和カウントに入らない（従来は
+        // apply_relax 自体が呼ばれなかった）。
+        let state_id = match self.transition(kind, v, kv_net) {
+            Some(id) => id,
+            None => return,
+        };
+        self.relaxations += 1;
+        let nd = self.cur_d + w;
+        let map_key = (v, if self.b_prime_aware { state_id } else { 0 });
+        match self.key_map.get(&map_key).copied() {
+            Some(eid) => {
+                if nd < self.entries[eid as usize].dist - 1e-9 {
+                    self.entries[eid as usize].dist = nd;
+                    self.entries[eid as usize].prev = Some((self.cur_k, kind));
+                    self.entries[eid as usize].state = state_id;
+                    self.heap_push(nd, eid);
+                }
+            }
+            None => {
+                let eid = self.entries.len() as u32;
+                self.entries.push(KvEntry {
+                    node: v,
+                    state: state_id,
+                    dist: nd,
+                    prev: Some((self.cur_k, kind)),
+                });
+                self.key_map.insert(map_key, eid);
+                self.heap_push(nd, eid);
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5505,87 +6390,39 @@ fn kv_explore(
     portal_adj: &IndexMap<String, Vec<String>, crate::types::FxBuildHasher>,
     flat_members: &IndexMap<String, Vec<String>, crate::types::FxBuildHasher>,
     pair_net_of_kv: &dyn Fn(&str, &str) -> Option<String>,
+    // pair_net 文脈（included_nets 構成）のキー。隣接・遷移
+    // キャッシュの文脈分離に使う。
+    extra_key: &str,
     // FIX69: 圧縮段で落ちた辺の禁止集合（`${kind}:${u}>${v}`）
     banned: &HashSet<String>,
 ) -> KvTree {
-    let fixed = store.meta.fixed.as_ref();
-    let net_node_sets = &store.statics.net_node_sets;
-    let effective_node = |x: &str, net: &str| -> Option<String> {
-        store.statics.effective_node(x, net)
-    };
+    kv_reset_caches_if_large(store.statics.id);
     // dir_verdict OFF時は旧 FIX70 意味論で fallback=false では
     // 最初/最後の一歩判定をしない。
     let step_filter_active = dir_filter_active(fallback);
-
-    const MAX_POPS: i64 = 8000;
-    const MAX_RELAX: i64 = 1_500_000;
-    let key_of = |node: &str, chain: &str| -> String {
-        if b_prime_aware {
-            format!("{node}\u{1}{chain}")
-        } else {
-            node.to_string()
-        }
-    };
-    let start_state: String = if !b_prime_aware {
-        String::new()
+    let statics_id = store.statics.id;
+    let ctx_id = kv_ctx_id(statics_id, graph.map(|g| g.graph_id()), extra_key);
+    let from_id = kv_intern_node(from);
+    let to_id = trip_to.map(kv_intern_node);
+    let start_state_id = if !b_prime_aware {
+        0
     } else {
         match region_of.get(from) {
-            Some(rf) if rf.starts_with("P:") => format_state_b(Some(&rf[2..]), from, ""),
-            _ => String::new(),
+            Some(rf) if rf.starts_with("P:") => {
+                kv_intern_state(&format_state_b(Some(&rf[2..]), from, ""))
+            }
+            _ => 0,
         }
     };
-    let start_key = key_of(from, &start_state);
 
-    // 高速化: ノード・状態文字列を intern し、dist/prev/heap を
-    // 整数キーで回す。緩和順・改善判定・heap の同点処理は従来と
-    // 同一で、最後に KvTree の文字列マップへ戻す（答え不変）。
-    struct Entry {
-        node: u32,
-        state: u32,
-        dist: f64,
-        prev: Option<(u32, ChainKind)>,
-    }
-    let mut node_ids: Vec<String> = Vec::new();
-    let mut node_idx: HashMap<String, u32, FxBuildHasher> = HashMap::default();
-    let mut state_ids: Vec<String> = Vec::new();
-    let mut state_idx: HashMap<String, u32, FxBuildHasher> = HashMap::default();
-    let mut intern_node = |node_ids: &mut Vec<String>,
-                           node_idx: &mut HashMap<String, u32, FxBuildHasher>,
-                           s: &str|
-     -> u32 {
-        if let Some(&i) = node_idx.get(s) {
-            return i;
-        }
-        let i = node_ids.len() as u32;
-        node_ids.push(s.to_string());
-        node_idx.insert(s.to_string(), i);
-        i
-    };
-    let from_id = intern_node(&mut node_ids, &mut node_idx, from);
-    let start_state_id = {
-        let i = state_ids.len() as u32;
-        state_idx.insert(start_state.clone(), i);
-        state_ids.push(start_state);
-        i
-    };
-    let mut entries: Vec<Entry> = vec![Entry {
-        node: from_id,
-        state: start_state_id,
-        dist: 0.0,
-        prev: None,
-    }];
-    let mut key_map: HashMap<(u32, u32), u32, FxBuildHasher> = HashMap::default();
-    key_map.insert(
-        (from_id, if b_prime_aware { start_state_id } else { 0 }),
-        0,
-    );
     // 双子同時ban（twin_ban）: ban辺の終点を双子群代表元へ寄せた集合。
-    let twin_canon = if crate::flags::flags().twin_ban && !banned.is_empty() {
-        graph.map(|g| twin_cluster_canonical(g))
-    } else {
-        None
-    };
-    let banned_canon: HashSet<String> = match &twin_canon {
+    let twin_canon_str: Option<Rc<HashMap<String, String, FxBuildHasher>>> =
+        if crate::flags::flags().twin_ban && !banned.is_empty() {
+            graph.map(|g| twin_cluster_canonical(g))
+        } else {
+            None
+        };
+    let banned_canon_legacy: HashSet<String> = match &twin_canon_str {
         Some(canon) => banned
             .iter()
             .map(|b| match b.rsplit_once('>') {
@@ -5598,322 +6435,203 @@ fn kv_explore(
             .collect(),
         None => HashSet::new(),
     };
+    let banned_parsed = parse_banned(banned);
+    let banned_canon_parsed = if banned_parsed.is_some() {
+        parse_banned(&banned_canon_legacy)
+    } else {
+        None
+    };
+    // canon 側が解析できない場合は全体を legacy 照合に落とす。
+    let (banned_parsed, banned_canon_parsed) =
+        if banned_parsed.is_some() && banned_canon_parsed.is_none() && !banned_canon_legacy.is_empty()
+        {
+            (None, None)
+        } else {
+            (banned_parsed, banned_canon_parsed)
+        };
+    let twin_canon: Option<HashMap<u32, u32, FxBuildHasher>> = twin_canon_str.as_ref().map(|canon| {
+        canon
+            .iter()
+            .map(|(k, v)| (kv_intern_node(k), kv_intern_node(v)))
+            .collect()
+    });
     // 同点正規化の救済段限定（tie_rescue）: banned再試行探索
     // （banned非空）でのみ heap 同点を (dist, ノード, 状態) の
     // 決定的順序で処理する。通常段・キャッシュ木（banned空）は
     // 従来どおり dist のみで比較し、答えは不変。
     let tie_active = crate::flags::flags().tie_rescue && !banned.is_empty();
-    let heap_less = |a: &(f64, u32),
-                     b: &(f64, u32),
-                     entries: &[Entry],
-                     node_ids: &[String],
-                     state_ids: &[String]|
-     -> bool {
-        if a.0 != b.0 {
-            return a.0 < b.0;
-        }
-        if !tie_active {
-            return false;
-        }
-        let ea = &entries[a.1 as usize];
-        let eb = &entries[b.1 as usize];
-        let na = &node_ids[ea.node as usize];
-        let nb = &node_ids[eb.node as usize];
-        if na != nb {
-            return na < nb;
-        }
-        let sa = &state_ids[ea.state as usize];
-        let sb = &state_ids[eb.state as usize];
-        if sa != sb {
-            return sa < sb;
-        }
-        a.1 < b.1
+    let entry_needed = step_filter_active
+        && node_meta(store, from).and_then(|m| m.entry_dir).is_some();
+    let exit_needed = step_filter_active
+        && trip_to
+            .map(|to| node_meta(store, to).and_then(|m| m.exit_dir).is_some())
+            .unwrap_or(false);
+
+    let mut ex = KvExplore {
+        store,
+        graph,
+        from,
+        from_id,
+        to_id,
+        trip_to,
+        vc,
+        b_prime_aware,
+        entry_peer,
+        region_of,
+        tie_active,
+        banned_parsed,
+        banned_legacy: banned,
+        banned_canon_parsed,
+        banned_canon_legacy,
+        twin_canon,
+        twin_canon_str,
+        entry_needed,
+        exit_needed,
+        entry_cache: HashMap::default(),
+        exit_cache: HashMap::default(),
+        entries: vec![KvEntry {
+            node: from_id,
+            state: start_state_id,
+            dist: 0.0,
+            prev: None,
+        }],
+        key_map: HashMap::default(),
+        heap: Vec::new(),
+        relaxations: 0,
+        cur_k: 0,
+        cur_d: 0.0,
+        cur_u: from_id,
+        cur_state: start_state_id,
+        cur_prev_node: None,
+        relevant: Vec::new(),
+        relevant_canon: Vec::new(),
+        diag: [0; 4],
     };
-    let mut heap: Vec<(f64, u32)> = Vec::new();
-    let heap_push = |heap: &mut Vec<(f64, u32)>,
-                     entries: &[Entry],
-                     node_ids: &[String],
-                     state_ids: &[String],
-                     d: f64,
-                     v: u32| {
-        heap.push((d, v));
-        let mut i = heap.len() - 1;
-        while i > 0 {
-            let p = (i - 1) >> 1;
-            if !heap_less(&heap[i], &heap[p], entries, node_ids, state_ids) {
-                break;
-            }
-            heap.swap(p, i);
-            i = p;
-        }
-    };
-    heap_push(&mut heap, &entries, &node_ids, &state_ids, 0.0, 0);
+    ex.key_map.insert(
+        (from_id, if b_prime_aware { start_state_id } else { 0 }),
+        0,
+    );
+    ex.heap_push(0.0, 0);
+
+    const MAX_POPS: i64 = 8000;
+    const MAX_RELAX: i64 = 1_500_000;
     let mut pops: i64 = 0;
-    let mut relaxations: i64 = 0;
     let mut first_pop: HashMap<u32, u32, FxBuildHasher> = HashMap::default();
 
-    while !heap.is_empty() {
+    while !ex.heap.is_empty() {
         // heapPop（TS と同一アルゴリズム。swap_remove(0) は末尾を根へ移す点で同一）
-        let top = heap.swap_remove(0);
-        if !heap.is_empty() {
+        let top = ex.heap.swap_remove(0);
+        if !ex.heap.is_empty() {
             let mut i = 0usize;
             loop {
                 let l = 2 * i + 1;
                 let r = l + 1;
                 let mut s = i;
-                if l < heap.len()
-                    && heap_less(&heap[l], &heap[s], &entries, &node_ids, &state_ids)
-                {
+                if l < ex.heap.len() && ex.heap_less(&ex.heap[l].clone(), &ex.heap[s].clone()) {
                     s = l;
                 }
-                if r < heap.len()
-                    && heap_less(&heap[r], &heap[s], &entries, &node_ids, &state_ids)
-                {
+                if r < ex.heap.len() && ex.heap_less(&ex.heap[r].clone(), &ex.heap[s].clone()) {
                     s = r;
                 }
                 if s == i {
                     break;
                 }
-                heap.swap(s, i);
+                ex.heap.swap(s, i);
                 i = s;
             }
         }
         let (d, k) = top;
-        if d > entries[k as usize].dist {
+        if d > ex.entries[k as usize].dist {
             continue;
         }
-        let u_id = entries[k as usize].node;
-        let u = node_ids[u_id as usize].clone();
+        let u_id = ex.entries[k as usize].node;
         first_pop.entry(u_id).or_insert(k);
         // 宛先指定の再試行探索は宛先の初回popで確定するので打ち切る
         // （キャッシュ木は trip_to=None で全探索。答え不変）。
-        if trip_to == Some(u.as_str()) {
+        if Some(u_id) == to_id {
             break;
         }
         pops += 1;
         if pops > MAX_POPS {
             break;
         }
-        let u_chain = state_ids[entries[k as usize].state as usize].clone();
-        let u_prev_node: Option<String> = if b_prime_aware {
-            entries[k as usize]
+        ex.cur_k = k;
+        ex.cur_d = d;
+        ex.cur_u = u_id;
+        ex.cur_state = ex.entries[k as usize].state;
+        ex.cur_prev_node = if b_prime_aware {
+            ex.entries[k as usize]
                 .prev
-                .map(|(pk, _)| node_ids[entries[pk as usize].node as usize].clone())
+                .map(|(pk, _)| ex.entries[pk as usize].node)
         } else {
             None
         };
-
-        // 緩和は適用順（ポータル→定額→グラフ→KV）を保ったままインライン適用する。
-        let apply_relax = |v: &str,
-                           w: f64,
-                           kind: ChainKind,
-                           chain: std::borrow::Cow<'_, str>,
-                           entries: &mut Vec<Entry>,
-                           key_map: &mut HashMap<(u32, u32), u32, FxBuildHasher>,
-                           node_ids: &mut Vec<String>,
-                           node_idx: &mut HashMap<String, u32, FxBuildHasher>,
-                           state_ids: &mut Vec<String>,
-                           state_idx: &mut HashMap<String, u32, FxBuildHasher>,
-                           heap: &mut Vec<(f64, u32)>,
-                           relaxations: &mut i64| {
-            if let Some(prev_node) = &u_prev_node {
-                if v == prev_node.as_str() {
-                    return;
-                }
-            }
-            // FIX69: 圧縮段で落ちた辺は再試行では使わない。
-            if !banned.is_empty()
-                && (banned.contains(&format!("{}:{}>{}", kind.name(), u, v))
-                    || (kind == ChainKind::Kv && banned.contains(&format!("kv:*>{}", v)))
-                    || (!banned_canon.is_empty() && {
-                        let vc = twin_canon
-                            .as_ref()
-                            .and_then(|c| c.get(v))
-                            .map(|s| s.as_str())
-                            .unwrap_or(v);
-                        banned_canon.contains(&format!("{}:{}>{}", kind.name(), u, vc))
-                            || (kind == ChainKind::Kv
-                                && banned_canon.contains(&format!("kv:*>{}", vc)))
-                    }))
-            {
-                return;
-            }
-            // 最初の一歩（入口方向）と最後の一歩（出口方向）が
-            // 端点方向に反する遷移は使わない。
-            if step_filter_active && u == from {
-                let step_path = [from.to_string(), v.to_string()];
-                if entry_verdict(store, graph, from, &step_path, entry_peer, Some(vc))
-                    == DirVerdict::Violation
-                {
-                    return;
-                }
-            }
-            if let Some(to) = trip_to {
-                if step_filter_active && v == to {
-                    let step_path = [u.clone(), to.to_string()];
-                    if exit_verdict(store, graph, to, &step_path, Some(from), Some(vc))
-                        == DirVerdict::Violation
-                    {
-                        return;
-                    }
-                }
-            }
-            *relaxations += 1;
-            let nd = d + w;
-            let v_id = if let Some(&i) = node_idx.get(v) {
-                i
-            } else {
-                let i = node_ids.len() as u32;
-                node_ids.push(v.to_string());
-                node_idx.insert(v.to_string(), i);
-                i
-            };
-            let state_id = if let Some(&i) = state_idx.get(chain.as_ref()) {
-                i
-            } else {
-                let i = state_ids.len() as u32;
-                state_idx.insert(chain.as_ref().to_string(), i);
-                state_ids.push(chain.into_owned());
-                i
-            };
-            let map_key = (v_id, if b_prime_aware { state_id } else { 0 });
-            match key_map.get(&map_key) {
-                Some(&eid) => {
-                    if nd < entries[eid as usize].dist - 1e-9 {
-                        entries[eid as usize].dist = nd;
-                        entries[eid as usize].prev = Some((k, kind));
-                        entries[eid as usize].state = state_id;
-                        heap_push(heap, entries, node_ids, state_ids, nd, eid);
-                    }
-                }
-                None => {
-                    let eid = entries.len() as u32;
-                    entries.push(Entry {
-                        node: v_id,
-                        state: state_id,
-                        dist: nd,
-                        prev: Some((k, kind)),
-                    });
-                    key_map.insert(map_key, eid);
-                    heap_push(heap, entries, node_ids, state_ids, nd, eid);
-                }
-            }
+        ex.relevant = match &ex.banned_parsed {
+            Some(edges) => relevant_banned(edges, u_id),
+            None => Vec::new(),
         };
+        ex.relevant_canon = match &ex.banned_canon_parsed {
+            Some(edges) => relevant_banned(edges, u_id),
+            None => Vec::new(),
+        };
+        let u_str = kv_node_str(u_id);
+
+        // 緩和は適用順（ポータル→定額→グラフ→KV）を保つ。
         // ポータル
-        if let Some(peers) = portal_adj.get(&u) {
-            for v in peers {
-                let chain = if b_prime_aware {
-                    hop_state(&u_chain, &u, v, &effective_node)
-                } else {
-                    std::borrow::Cow::Borrowed("")
-                };
-                apply_relax(v, 0.0, ChainKind::Portal, chain, &mut entries, &mut key_map, &mut node_ids, &mut node_idx, &mut state_ids, &mut state_idx, &mut heap, &mut relaxations);
-            }
+        let portal = kv_portal_adj(statics_id, u_id, &u_str, portal_adj);
+        ex.diag[0] += portal.len() as u64;
+        for &v in portal.iter() {
+            ex.apply(v, 0.0, ChainKind::Portal, None);
         }
         // 定額ネットワーク内
-        if let Some(fixed) = fixed {
-            if let Some(net_u) = fixed.node_network.get(&u) {
-                if let Some(fare) = fixed.networks.get(net_u).and_then(|n| n.fares[vc.idx()]) {
-                    if let Some(members) = flat_members.get(net_u) {
-                        for v in members {
-                            if v != &u {
-                                let chain = if b_prime_aware {
-                                    flat_state(&u_chain)
-                                } else {
-                                    std::borrow::Cow::Borrowed("")
-                                };
-                                apply_relax(v, fare, ChainKind::Flat, chain, &mut entries, &mut key_map, &mut node_ids, &mut node_idx, &mut state_ids, &mut state_idx, &mut heap, &mut relaxations);
-                            }
-                        }
-                    }
+        if let Some((fare, members)) = kv_flat_adj(store, statics_id, u_id, &u_str, vc, flat_members)
+        {
+            ex.diag[1] += members.len() as u64;
+            for &v in members.iter() {
+                if v != u_id {
+                    ex.apply(v, fare, ChainKind::Flat, None);
                 }
             }
         }
         // グラフ辺
         if let Some(g) = graph {
-            if let Some(entries_g) = g.adj.get(&u) {
-                for e in entries_g {
-                    let chain = if b_prime_aware {
-                        hop_state(&u_chain, &u, &e.to, &effective_node)
-                    } else {
-                        std::borrow::Cow::Borrowed("")
-                    };
-                    let w = proxy_edge_weight(e, vc);
-                    apply_relax(&e.to, w, ChainKind::Graph, chain, &mut entries, &mut key_map, &mut node_ids, &mut node_idx, &mut state_ids, &mut state_idx, &mut heap, &mut relaxations);
-                }
+            let gadj = kv_graph_adj(g, u_id, &u_str, vc);
+            ex.diag[2] += gadj.len() as u64;
+            for &(v, w) in gadj.iter() {
+                ex.apply(v, w, ChainKind::Graph, None);
             }
         }
         // KV 公表ペア
-        if let Some(outs) = store.pairs.outs_of(&u) {
-            for (v, classes) in outs {
-                let entry = match classes[vc.idx()] {
-                    Some(e) => e,
-                    None => continue,
-                };
-                if entry.mirror || (entry.n.is_none() && entry.e.is_none()) {
-                    continue;
-                }
-                let c = if mode == ComposeMode::Etc { entry.e } else { entry.n };
-                let c = match c {
-                    Some(c) => c,
-                    None => continue,
-                };
-                if !b_prime_aware {
-                    let chain = match pair_net_of_kv(&u, v) {
-                        Some(pnet) => std::borrow::Cow::Owned(format!("{pnet}\u{1}{u}")),
-                        None => std::borrow::Cow::Borrowed(""),
-                    };
-                    apply_relax(v, c, ChainKind::Kv, chain, &mut entries, &mut key_map, &mut node_ids, &mut node_idx, &mut state_ids, &mut state_idx, &mut heap, &mut relaxations);
-                    continue;
-                }
-                let next_state = kv_state_next(
-                    store,
-                    vc,
-                    &u_chain,
-                    &u,
-                    v,
-                    region_of,
-                    net_node_sets,
-                    &effective_node,
-                    pair_net_of_kv,
-                );
-                if let Some(next_state) = next_state {
-                    apply_relax(v, c, ChainKind::Kv, next_state, &mut entries, &mut key_map, &mut node_ids, &mut node_idx, &mut state_ids, &mut state_idx, &mut heap, &mut relaxations);
-                }
-            }
+        let kvadj = kv_kv_adj(
+            store,
+            statics_id,
+            ctx_id,
+            u_id,
+            &u_str,
+            vc,
+            mode,
+            pair_net_of_kv,
+        );
+        ex.diag[3] += kvadj.len() as u64;
+        for entry in kvadj.iter() {
+            ex.apply(entry.v, entry.w, ChainKind::Kv, entry.kv_net);
         }
 
-        if relaxations > MAX_RELAX {
+        if ex.relaxations > MAX_RELAX {
             break;
         }
     }
-    stats::add_count(4, pops as u64);
-    stats::add_count(5, relaxations as u64);
-    // KvTree の文字列マップへ戻す。
-    let vk_of = |eid: u32| -> String {
-        let e = &entries[eid as usize];
-        key_of(
-            &node_ids[e.node as usize],
-            &state_ids[e.state as usize],
-        )
-    };
-    let mut prev: HashMap<String, (String, ChainKind), FxBuildHasher> = HashMap::default();
-    let mut node_of: HashMap<String, String, FxBuildHasher> = HashMap::default();
-    for (eid, e) in entries.iter().enumerate() {
-        let vk = vk_of(eid as u32);
-        node_of.insert(vk.clone(), node_ids[e.node as usize].clone());
-        if let Some((pk, kind)) = e.prev {
-            prev.insert(vk, (vk_of(pk), kind));
+    KV_DIAG.with(|c| {
+        let mut total = c.get();
+        for i in 0..4 {
+            total[i] += ex.diag[i];
         }
-    }
-    let first_pop: HashMap<String, String, FxBuildHasher> = first_pop
-        .into_iter()
-        .map(|(node, eid)| (node_ids[node as usize].clone(), vk_of(eid)))
-        .collect();
+        c.set(total);
+    });
+    stats::add_count(4, pops as u64);
+    stats::add_count(5, ex.relaxations as u64);
     KvTree {
-        prev,
-        node_of,
-        start_key,
+        entries: ex.entries,
         first_pop,
     }
 }
@@ -5931,25 +6649,23 @@ fn kv_price_path(
     region_of: &IndexMap<String, String, crate::types::FxBuildHasher>,
     pair_net_of_kv: &dyn Fn(&str, &str) -> Option<String>,
     tree: &KvTree,
-    final_key: String,
+    final_key: u32,
 ) -> (Option<CompResult>, Option<String>) {
     // FIX69: 失敗時は禁止すべき辺（`${kind}:${u}>${v}`）を返す。
     let fixed = store.meta.fixed.as_ref();
-    let prev = &tree.prev;
-    let node_of = &tree.node_of;
-    let start_key = &tree.start_key;
 
-    // ノード列の復元
+    // ノード列の復元（entry id の prev 鎖を辿る。開始 entry は 0）
     let mut nodes_path: Vec<String> = Vec::new();
     let mut kinds: Vec<ChainKind> = Vec::new();
     {
         let mut cur = final_key;
-        while cur != *start_key {
-            let (p, kind) = match prev.get(&cur) {
-                Some(x) => x.clone(),
+        while cur != 0 {
+            let entry = &tree.entries[cur as usize];
+            let (p, kind) = match entry.prev {
+                Some(x) => x,
                 None => return (None, None),
             };
-            nodes_path.push(node_of.get(&cur).unwrap().clone());
+            nodes_path.push(kv_node_str(entry.node).to_string());
             kinds.push(kind);
             cur = p;
         }
@@ -6376,6 +7092,7 @@ fn used_contains_csv(used_csv: &str, net: &str) -> bool {
     !used_csv.is_empty() && used_csv.split(',').any(|p| p == net)
 }
 
+#[allow(dead_code)] // 文字列版の参照実装（直接計算版 transition と等価）
 fn hop_state<'a>(
     st: &'a str,
     u: &str,
@@ -6396,6 +7113,7 @@ fn hop_state<'a>(
     std::borrow::Cow::Owned(format_state_b(None, "", &used))
 }
 
+#[allow(dead_code)] // 文字列版の参照実装（直接計算版 transition と等価）
 fn flat_state(st: &str) -> std::borrow::Cow<'_, str> {
     let c = parse_state_b(st);
     match c.net {
@@ -6408,6 +7126,7 @@ fn flat_state(st: &str) -> std::borrow::Cow<'_, str> {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)] // 文字列版の参照実装（直接計算版 transition と等価）
 fn kv_state_next<'a>(
     store: &Store,
     vc: VehicleClass,
@@ -6417,7 +7136,8 @@ fn kv_state_next<'a>(
     region_of: &IndexMap<String, String, crate::types::FxBuildHasher>,
     net_node_sets: &IndexMap<String, HashSet<String, FxBuildHasher>, FxBuildHasher>,
     effective_node: EffectiveNodeFn,
-    pair_net_of_kv: &dyn Fn(&str, &str) -> Option<String>,
+    // pair_net_of_kv(u, v) の値（隣接キャッシュ構築時に確定済み）
+    pair_net: Option<&str>,
 ) -> Option<std::borrow::Cow<'a, str>> {
     let c = parse_state_b(st);
     let mut used_csv: std::borrow::Cow<'_, str> = std::borrow::Cow::Borrowed(c.used_csv);
@@ -6425,7 +7145,7 @@ fn kv_state_next<'a>(
         let eu = effective_node(u, net);
         let ev = effective_node(v, net);
         if let (Some(_eu), Some(ev)) = (eu, ev) {
-            if region_of.get(c.start).map(|s| s.as_str()) == Some(format!("P:{net}").as_str()) {
+            if matches!(region_of.get(c.start), Some(r) if r.len() == net.len() + 2 && r.starts_with("P:") && &r[2..] == net) {
                 let direct_entry = store
                     .pairs
                     .outs_of(c.start)
@@ -6441,7 +7161,7 @@ fn kv_state_next<'a>(
         }
         used_csv = std::borrow::Cow::Owned(used_insert_csv(c.used_csv, net));
     }
-    let mut net = pair_net_of_kv(u, v);
+    let mut net = pair_net.map(|s| s.to_string());
     if net.is_none() {
         for cand in net_node_sets.keys() {
             if effective_node(u, cand).is_some() && effective_node(v, cand).is_some() {
@@ -6545,6 +7265,7 @@ pub mod stats {
                 }
             })
         });
+        out.push_str(&super::kv_cache_stats());
         out
     }
 }
@@ -8357,5 +9078,65 @@ mod tests {
         // breakdown 合計の上限後料金への一致は get_fare_wrapper の
         // reconcile が担う（合成候補単体では上限前の合計）。
         assert!(!body.breakdown.is_empty());
+    }
+
+    // kv 探索高速化（2026-12-30）: banned 事前解析が従来の
+    // format! 照合と一致すること、状態分解・再構築が
+    // format_state_b / parse_state_b と往復すること。
+    #[test]
+    fn kv_fast_banned_and_state_roundtrip() {
+        let banned: HashSet<String> = [
+            "kv:STN-001>AKITA-01".to_string(),
+            "kv:*>STN-062".to_string(),
+            "graph:A-01>B-02".to_string(),
+            "portal:P-01>P-02".to_string(),
+        ]
+        .into_iter()
+        .collect();
+        let parsed = parse_banned(&banned).expect("parseable banned");
+        for (kind, u, v) in [
+            (ChainKind::Kv, "STN-001", "AKITA-01"),
+            (ChainKind::Kv, "OTHER-01", "STN-062"),
+            (ChainKind::Graph, "OTHER-01", "STN-062"),
+            (ChainKind::Graph, "A-01", "B-02"),
+            (ChainKind::Kv, "A-01", "B-02"),
+            (ChainKind::Portal, "P-01", "P-02"),
+            (ChainKind::Flat, "P-01", "P-02"),
+        ] {
+            let legacy = banned.contains(&format!("{}:{}>{}", kind.name(), u, v))
+                || (kind == ChainKind::Kv && banned.contains(&format!("kv:*>{}", v)));
+            let fast = banned_hit(
+                &relevant_banned(&parsed, kv_intern_node(u)),
+                kind,
+                kv_intern_node(v),
+            );
+            assert_eq!(legacy, fast, "{kind:?} {u}>{v}");
+        }
+        // 解析できない形は legacy 照合へ落とす
+        let weird: HashSet<String> = ["kv:A>B>C".to_string()].into_iter().collect();
+        assert!(parse_banned(&weird).is_none());
+
+        // 状態の分解・再構築の往復
+        for text in [
+            format_state_b(Some("SHUTOKO"), "STN-001", ""),
+            format_state_b(Some("SHUTOKO"), "STN-001", "HANSHIN,SHUTOKO"),
+            format_state_b(None, "", "HANSHIN"),
+            format_state_b(None, "", ""),
+        ] {
+            let id = kv_intern_state(&text);
+            let (net, start, used) = kv_state_info(id);
+            assert_eq!(kv_construct_state(net, start, used), id, "{text:?}");
+            assert_eq!(&*kv_state_str(id), text.as_str());
+        }
+        // used_insert の id 版は文字列版と一致する
+        let used = kv_intern_used("HANSHIN,SHUTOKO");
+        let net = kv_intern_net("NAGOYA");
+        assert_eq!(
+            &*kv_used_str(kv_used_insert(used, net)),
+            used_insert_csv("HANSHIN,SHUTOKO", "NAGOYA").as_str()
+        );
+        assert_eq!(kv_used_insert(used, kv_intern_net("HANSHIN")), used);
+        assert!(kv_used_contains(used, kv_intern_net("SHUTOKO")));
+        assert!(!kv_used_contains(used, net));
     }
 }
