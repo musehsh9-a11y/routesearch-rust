@@ -42,6 +42,12 @@
 //     全段の物理検査（f0f863b＋86fd497 restricted_pair）。
 //     OFF: 再訪・即時Uターン・ns区間・restricted_pair の
 //     検査を外す。
+//   weakscan_contiguous 既定 ON
+//     弱い証拠スキャンを端点から同路線・同group連続区間に限定
+//     （E条件）。OFF: 経路全体を走査する従来判定（D条件）。
+//     all=on/off の対象外（ablation意味論を変えない）。
+//   candidate_pool_fix 既定 OFF
+//     候補生成側対処（測定用）。all= の対象外。
 //   lawler          既定 ON
 //     Yen法の Lawler 改良（6844d73、spur開始位置の繰上げ）。
 //     OFF: 古典的 Yen（毎回 spur を先頭から）。
@@ -63,6 +69,8 @@ pub struct Flags {
     pub final_rescue: bool,
     pub physical_check: bool,
     pub lawler: bool,
+    pub weakscan_contiguous: bool,
+    pub candidate_pool_fix: bool,
 }
 
 impl Default for Flags {
@@ -76,12 +84,16 @@ impl Default for Flags {
             final_rescue: true,
             physical_check: true,
             lawler: true,
+            // 弱スキャン連続限定（E条件）。OFFで従来の全経路走査（D条件）。
+            weakscan_contiguous: true,
+            // 候補生成側対処（測定用、既定OFF）。
+            candidate_pool_fix: false,
         }
     }
 }
 
 /// (名前, 環境変数名) の一覧。summary の並びもこの順。
-pub const FLAG_NAMES: [(&str, &str); 7] = [
+pub const FLAG_NAMES: [(&str, &str); 9] = [
     ("etc_priority", "RSFARE_FLAG_ETC_PRIORITY"),
     ("dir_verdict", "RSFARE_FLAG_DIR_VERDICT"),
     ("structural_guard", "RSFARE_FLAG_STRUCTURAL_GUARD"),
@@ -89,6 +101,8 @@ pub const FLAG_NAMES: [(&str, &str); 7] = [
     ("final_rescue", "RSFARE_FLAG_FINAL_RESCUE"),
     ("physical_check", "RSFARE_FLAG_PHYSICAL_CHECK"),
     ("lawler", "RSFARE_FLAG_LAWLER"),
+    ("weakscan_contiguous", "RSFARE_FLAG_WEAKSCAN_CONTIGUOUS"),
+    ("candidate_pool_fix", "RSFARE_FLAG_CANDIDATE_POOL_FIX"),
 ];
 
 impl Flags {
@@ -101,6 +115,8 @@ impl Flags {
             "final_rescue" => self.final_rescue = value,
             "physical_check" => self.physical_check = value,
             "lawler" => self.lawler = value,
+            "weakscan_contiguous" => self.weakscan_contiguous = value,
+            "candidate_pool_fix" => self.candidate_pool_fix = value,
             "all" => {
                 self.etc_priority = value;
                 self.dir_verdict = value;
@@ -124,6 +140,8 @@ impl Flags {
             "final_rescue" => self.final_rescue,
             "physical_check" => self.physical_check,
             "lawler" => self.lawler,
+            "weakscan_contiguous" => self.weakscan_contiguous,
+            "candidate_pool_fix" => self.candidate_pool_fix,
             _ => unreachable!("FLAG_NAMES 以外: {name}"),
         }
     }
@@ -210,6 +228,8 @@ mod tests {
         assert!(f.final_rescue);
         assert!(f.physical_check);
         assert!(f.lawler);
+        assert!(f.weakscan_contiguous);
+        assert!(!f.candidate_pool_fix);
     }
 
     #[test]
@@ -222,7 +242,7 @@ mod tests {
         assert!(!f.lawler);
         assert_eq!(
             f.summary(),
-            "etc_priority=0,dir_verdict=1,structural_guard=0,route_positions=0,final_rescue=0,physical_check=0,lawler=0"
+            "etc_priority=0,dir_verdict=1,structural_guard=0,route_positions=0,final_rescue=0,physical_check=0,lawler=0,weakscan_contiguous=1,candidate_pool_fix=0"
         );
     }
 

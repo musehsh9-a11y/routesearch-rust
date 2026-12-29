@@ -1080,6 +1080,69 @@ fn ord_sign_of(store: &Store, a_id: &str, b_id: &str) -> Option<i64> {
     Some(if d > 0.0 { 1 } else if d < 0.0 { -1 } else { 0 })
 }
 
+/// 弱い証拠の符号。端点から同路線・同 ord_group が連続する間だけ
+/// 走査し、最初の非ゼロ ord 符号を返す（チェッカーv2の contiguous
+/// 原則と同一）。別路線・別groupで打ち切り、経路後方の再進入
+/// ノードは見ない。ループして許可側から接近する正当経路を
+/// 再進入符号で誤判定しないため。同路線・同groupで符号が決まら
+/// ないノード（同ord双子・ord欠落）は連続を切らず次を見る。
+fn contiguous_weak_sign(
+    store: &Store,
+    endpoint: &str,
+    path: &[String],
+    entry: bool,
+) -> Option<i64> {
+    let em = node_meta(store, endpoint)?;
+    if em.route.is_empty() || path.len() < 2 {
+        return None;
+    }
+    let group = em.ord_group.as_deref().unwrap_or("");
+    let seq: Vec<&String> = if entry {
+        path.iter().skip(1).collect()
+    } else {
+        path[..path.len() - 1].iter().rev().collect()
+    };
+    for id in seq {
+        let m = node_meta(store, id)?;
+        if m.route != em.route || m.ord_group.as_deref().unwrap_or("") != group {
+            break;
+        }
+        let sign = if entry {
+            ord_sign_of(store, endpoint, id)
+        } else {
+            ord_sign_of(store, id, endpoint)
+        };
+        if let Some(sign) = sign {
+            if sign != 0 {
+                return Some(sign);
+            }
+        }
+    }
+    None
+}
+
+/// 弱い証拠の符号（フラグで連続限定/全経路走査を切替）。
+fn weak_sign(store: &Store, endpoint: &str, path: &[String], entry: bool) -> Option<i64> {
+    if crate::flags::flags().weakscan_contiguous {
+        return contiguous_weak_sign(store, endpoint, path, entry);
+    }
+    if entry {
+        for id in path.iter().skip(1) {
+            if let Some(sign) = ord_sign_of(store, endpoint, id) {
+                if sign != 0 { return Some(sign); }
+            }
+        }
+    } else {
+        let upto = path.len().saturating_sub(1);
+        for id in path[..upto].iter().rev() {
+            if let Some(sign) = ord_sign_of(store, id, endpoint) {
+                if sign != 0 { return Some(sign); }
+            }
+        }
+    }
+    None
+}
+
 /// peer 符号で入口方向が確定する場合は Some(可否)、経路符号を
 /// 見る必要がある場合は None。entry_dir が無ければ Some(true)。
 fn entry_peer_decision(
@@ -1454,16 +1517,12 @@ fn entry_verdict(
             }
         }
     }
-    for id in path.iter().skip(1) {
-        if let Some(sign) = ord_sign_of(store, from_id, id) {
-            if sign != 0 {
-                return if sign as f64 == dir {
-                    DirVerdict::Ok
-                } else {
-                    DirVerdict::Violation
-                };
-            }
-        }
+    if let Some(sign) = weak_sign(store, from_id, path, true) {
+        return if sign as f64 == dir {
+            DirVerdict::Ok
+        } else {
+            DirVerdict::Violation
+        };
     }
     DirVerdict::Unknown
 }
@@ -1528,17 +1587,12 @@ fn exit_verdict(
             }
         }
     }
-    let upto = path.len() - 1;
-    for id in path[..upto].iter().rev() {
-        if let Some(sign) = ord_sign_of(store, id, to_id) {
-            if sign != 0 {
-                return if sign as f64 == dir {
-                    DirVerdict::Ok
-                } else {
-                    DirVerdict::Violation
-                };
-            }
-        }
+    if let Some(sign) = weak_sign(store, to_id, path, false) {
+        return if sign as f64 == dir {
+            DirVerdict::Ok
+        } else {
+            DirVerdict::Violation
+        };
     }
     DirVerdict::Unknown
 }
@@ -4722,7 +4776,18 @@ fn kv_chain_run(
         &tree,
         final_key,
     );
+    // candidate_pool_fix: 救済段（allow_retry）では最初に通った
+    // 候補で終了せず、再試行で得た採用候補を集めて最安を選ぶ。
+    // 弱スキャン連続限定で従来は方向違反として落ちていた迂回候補が
+    // 通るようになると、合法接近の安い候補（例: 貝塚JCT経由）に
+    // 到達する前に高額候補で再試行が打ち切られ値上げになるため。
+    // 採用候補の最終 leg 開始遷移を禁止して次善候補を探す。
+    let pool_fix = crate::flags::flags().candidate_pool_fix && allow_retry;
+    let mut best_rescue: Option<CompResult> = None;
     if result.is_some() {
+        // 初期候補（Dijkstra最安proxy経路）がそのまま通る場合は
+        // 順序の問題がないため従来どおり即採用する。収集は
+        // 却下を経て再試行で通った候補に対してのみ行う。
         return result;
     }
     // banned 再試行は最終段のみ（2026-12-27 方針）。通常段で
@@ -4731,7 +4796,7 @@ fn kv_chain_run(
     // 生んだ（72e 全OD実測）ため、全段で無回答だった場合の救済
     // としてだけ使う。部分区間（合成 leg 等）では使わない。
     if !allow_retry {
-        return None;
+        return best_rescue;
     }
     // FIX69: 圧縮段（ガードB'・leg 価格付け・端点方向・物理検査）で
     // 落ちた場合は、落ちた遷移を禁止して次善経路で再試行する
@@ -4781,11 +4846,21 @@ fn kv_chain_run(
             final_key,
         );
         if result.is_some() {
-            return result;
+            if !pool_fix {
+                return result;
+            }
+            let cand = result.unwrap();
+            let better = match &best_rescue {
+                None => true,
+                Some(b) => fare_key(&cand.fares, cand.dist) < fare_key(&b.fares, b.dist),
+            };
+            if better {
+                best_rescue = Some(cand);
+            }
         }
         ban_edge = next_ban;
     }
-    None
+    best_rescue
 }
 
 struct KvTree {
@@ -5576,6 +5651,10 @@ fn kv_price_path(
             return (None, ban_for_leg(leg_idx));
         }
     }
+    // 成功時も最終 leg 開始遷移を返す。候補収集（candidate_pool_fix）
+    // で採用候補の最終接近を禁止して次善候補を探すため。従来経路は
+    // 成功時に ban を使わないため挙動不変。
+    let final_ban = ban_for_leg(legs.len() - 1);
     (
         Some(CompResult {
             fares: FareSet {
@@ -5588,7 +5667,7 @@ fn kv_price_path(
             path,
             legs,
         }),
-        None,
+        final_ban,
     )
 }
 
@@ -7090,12 +7169,27 @@ fn route7_synth_endpoint_check(
     if entry_sign.is_none() || exit_sign.is_none() {
         let passed: Vec<Option<&NodeMeta>> =
             body.passed.iter().map(|(id, _)| meta_of(id)).collect();
+        // 弱い証拠の補完も端点から同路線・同groupが連続する間だけ
+        // （entry/exit_verdict と同一原則。ループ接近を再進入符号で
+        // 誤判定しない）。
         if entry_sign.is_none() {
             for n in passed.iter().skip(1) {
-                if let Some(sign) = ord_sign(from_meta, *n) {
-                    if sign != 0 {
+                match ord_sign(from_meta, *n) {
+                    Some(sign) if sign != 0 => {
                         entry_sign = Some(sign);
                         break;
+                    }
+                    Some(_) => continue,
+                    None => {
+                        // 同路線・同groupで符号未確定（同ord双子・
+                        // ord欠落）は連続を切らない。それ以外は打ち切り。
+                        let same = matches!((from_meta, *n), (Some(a), Some(b))
+                            if !a.route.is_empty() && a.route == b.route
+                                && a.ord_group.as_deref().unwrap_or("")
+                                    == b.ord_group.as_deref().unwrap_or(""));
+                        if !same && crate::flags::flags().weakscan_contiguous {
+                            break;
+                        }
                     }
                 }
             }
@@ -7103,10 +7197,20 @@ fn route7_synth_endpoint_check(
         if exit_sign.is_none() {
             let upto = passed.len().saturating_sub(1);
             for n in passed[..upto].iter().rev() {
-                if let Some(sign) = ord_sign(*n, to_meta) {
-                    if sign != 0 {
+                match ord_sign(*n, to_meta) {
+                    Some(sign) if sign != 0 => {
                         exit_sign = Some(sign);
                         break;
+                    }
+                    Some(_) => continue,
+                    None => {
+                        let same = matches!((to_meta, *n), (Some(a), Some(b))
+                            if !a.route.is_empty() && a.route == b.route
+                                && a.ord_group.as_deref().unwrap_or("")
+                                    == b.ord_group.as_deref().unwrap_or(""));
+                        if !same && crate::flags::flags().weakscan_contiguous {
+                            break;
+                        }
                     }
                 }
             }
@@ -7300,12 +7404,27 @@ fn get_fare_checked_attempt(
     if entry_sign.is_none() || exit_sign.is_none() {
         let passed: Vec<Option<&NodeMeta>> =
             body.passed.iter().map(|(id, _)| meta_of(id)).collect();
+        // 弱い証拠の補完も端点から同路線・同groupが連続する間だけ
+        // （entry/exit_verdict と同一原則。ループ接近を再進入符号で
+        // 誤判定しない）。
         if entry_sign.is_none() {
             for n in passed.iter().skip(1) {
-                if let Some(sign) = ord_sign(from_meta, *n) {
-                    if sign != 0 {
+                match ord_sign(from_meta, *n) {
+                    Some(sign) if sign != 0 => {
                         entry_sign = Some(sign);
                         break;
+                    }
+                    Some(_) => continue,
+                    None => {
+                        // 同路線・同groupで符号未確定（同ord双子・
+                        // ord欠落）は連続を切らない。それ以外は打ち切り。
+                        let same = matches!((from_meta, *n), (Some(a), Some(b))
+                            if !a.route.is_empty() && a.route == b.route
+                                && a.ord_group.as_deref().unwrap_or("")
+                                    == b.ord_group.as_deref().unwrap_or(""));
+                        if !same && crate::flags::flags().weakscan_contiguous {
+                            break;
+                        }
                     }
                 }
             }
@@ -7313,10 +7432,20 @@ fn get_fare_checked_attempt(
         if exit_sign.is_none() {
             let upto = passed.len().saturating_sub(1);
             for n in passed[..upto].iter().rev() {
-                if let Some(sign) = ord_sign(*n, to_meta) {
-                    if sign != 0 {
+                match ord_sign(*n, to_meta) {
+                    Some(sign) if sign != 0 => {
                         exit_sign = Some(sign);
                         break;
+                    }
+                    Some(_) => continue,
+                    None => {
+                        let same = matches!((to_meta, *n), (Some(a), Some(b))
+                            if !a.route.is_empty() && a.route == b.route
+                                && a.ord_group.as_deref().unwrap_or("")
+                                    == b.ord_group.as_deref().unwrap_or(""));
+                        if !same && crate::flags::flags().weakscan_contiguous {
+                            break;
+                        }
                     }
                 }
             }
