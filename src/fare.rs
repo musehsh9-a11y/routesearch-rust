@@ -1288,6 +1288,36 @@ fn revived_by_weakscan(
     entry_revived || exit_revived
 }
 
+/// detour_guard_revived の対象候補か（復活候補かつ距離比2倍以上
+/// かつ直線との差50km以上）。基準の根拠は最終ガード側のコメント参照。
+fn is_revived_detour(
+    store: &Store,
+    graph: Option<&Graph>,
+    from: &str,
+    to: &str,
+    body: &FareBody,
+) -> bool {
+    if !crate::flags::flags().detour_guard_revived {
+        return false;
+    }
+    let straight = straight_dist_km(store, from, to);
+    let dist = body.distance_km.unwrap_or(0.0);
+    straight > 0.0
+        && dist >= straight * 2.0
+        && dist - straight >= 50.0
+        && revived_by_weakscan(
+            store,
+            graph,
+            from,
+            to,
+            &body
+                .passed
+                .iter()
+                .map(|(id, _)| id.clone())
+                .collect::<Vec<_>>(),
+        )
+}
+
 /// peer 符号で入口方向が確定する場合は Some(可否)、経路符号を
 /// 見る必要がある場合は None。entry_dir が無ければ Some(true)。
 fn entry_peer_decision(
@@ -6710,8 +6740,25 @@ fn get_fare_inner(
             ("stage_kv_false", try_kv_chain(false)),
             ("stage_comp_true", try_composition(true)),
         ];
+        // 大回りガードは候補段階でも効かせる: 復活大回り候補が
+        // 最安でも、他候補があればそちらを選ぶ（最終回答で落として
+        // 無回答化するより次善回答を残す）。全候補が大回りの場合
+        // は従来どおり選び、最終ガードで無回答にする。
+        let has_alternative = cands.iter().any(|(_, c)| {
+            c.as_ref()
+                .map(|b| !is_revived_detour(store, graph, from, to, b))
+                .unwrap_or(false)
+        });
         let mut best: Option<FareBody> = None;
         for (label, cand) in cands {
+            if has_alternative
+                && cand
+                    .as_ref()
+                    .map(|b| is_revived_detour(store, graph, from, to, b))
+                    .unwrap_or(false)
+            {
+                continue;
+            }
             trace_stage(label, cand.as_ref().map(|b| &b.fares), cand.as_ref().and_then(|b| b.distance_km));
             if let Some(cand) = cand {
                 let better = match &best {
@@ -6745,7 +6792,8 @@ fn get_fare_inner(
         }
         match try_kv_chain(true) {
             Some(rescue)
-                if fare_key_select(
+                if !is_revived_detour(store, graph, from, to, &rescue)
+                    && fare_key_select(
                     &rescue.fares,
                     rescue.distance_km.unwrap_or(f64::INFINITY),
                 ) < fare_key_select(
