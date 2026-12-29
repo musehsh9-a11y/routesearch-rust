@@ -2,6 +2,14 @@
 //   rsfare precompute --data-dir <api/data> --out-dir <out> [--parallel N]
 //                     [--origins id,id] [--shard-range A-B] [--limit-origins N]
 //                     [--worker-id i --workers N]
+//                     [--dest-worker-id i --dest-workers N | --dest-range A:B]
+//                     （宛先レンジ分割。既定は全宛先＝従来通り。部分シャードは
+//                      shard-<起点>.d<開始>-<終了>.bin、manifest に destStart/
+//                      destEnd を記録。統合は merge-shards）
+//   rsfare merge-shards --in-dirs dir1,dir2,... --out-dir <out>
+//                     [--origins id,id] [--allow-incomplete]
+//                     （部分シャード群を通常シャードへ統合。宛先総数は
+//                      in-dirs の meta.bin から読む）
 //   rsfare verify-vectors --data-dir <dir> --vectors <jsonl>
 //   rsfare bench-origin --data-dir <dir> --origin <id>
 //   rsfare fare --data-dir <dir> <from> <to> <class>
@@ -20,7 +28,10 @@ mod types;
 
 use data::{load_store, Store};
 use fare::{get_fare, to_class_result, FareResult};
-use shard::{build_meta, encode_meta, encode_shard, validate_encodable, ClassResult};
+use shard::{
+    build_meta, encode_meta, encode_shard_range, merge_shard_parts,
+    parse_meta_header, parse_shard, validate_encodable, ClassResult,
+};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -105,8 +116,26 @@ fn shard_file_name(origin_index: usize) -> String {
     format!("shard-{origin_index:05}.bin")
 }
 
-fn read_manifests(out_dir: &Path) -> HashMap<usize, serde_json::Value> {
-    let mut by_origin: HashMap<usize, serde_json::Value> = HashMap::new();
+/// 部分シャードのファイル名（宛先レンジ [start, end)）。
+fn partial_shard_file_name(origin_index: usize, dest_start: usize, dest_end: usize) -> String {
+    format!("shard-{origin_index:05}.d{dest_start:05}-{dest_end:05}.bin")
+}
+
+/// manifest 行の宛先レンジ（部分シャードのみ destStart/destEnd を持つ。
+/// 無ければ全宛先＝従来形式）。
+fn row_dest_range(row: &serde_json::Value) -> (Option<usize>, Option<usize>) {
+    (
+        row.get("destStart").and_then(|v| v.as_u64()).map(|v| v as usize),
+        row.get("destEnd").and_then(|v| v.as_u64()).map(|v| v as usize),
+    )
+}
+
+/// manifest を (起点index, destStart, destEnd) で引く。全宛先の行は
+/// (起点, None, None)。同じ起点の部分シャードが複数あっても衝突しない。
+type ManifestKey = (usize, Option<usize>, Option<usize>);
+
+fn read_manifests(out_dir: &Path) -> HashMap<ManifestKey, serde_json::Value> {
+    let mut by_origin: HashMap<ManifestKey, serde_json::Value> = HashMap::new();
     let entries = match std::fs::read_dir(out_dir) {
         Ok(e) => e,
         Err(_) => return by_origin,
@@ -125,7 +154,8 @@ fn read_manifests(out_dir: &Path) -> HashMap<usize, serde_json::Value> {
                 }
                 if let Ok(row) = serde_json::from_str::<serde_json::Value>(line) {
                     if let Some(idx) = row.get("originIndex").and_then(|v| v.as_u64()) {
-                        by_origin.insert(idx as usize, row);
+                        let (ds, de) = row_dest_range(&row);
+                        by_origin.insert((idx as usize, ds, de), row);
                     }
                 }
             }
@@ -167,37 +197,35 @@ fn is_complete(out_dir: &Path, row: Option<&serde_json::Value>, data_version: &s
     }
 }
 
-fn compute_origin(
+/// 宛先レンジ [dest_start, dest_end) だけを計算する。各宛先×車種は
+/// 独立な get_fare 呼び出しなので、レンジ分割しても結果は不変
+/// （スレッドローカルキャッシュの温まり具合だけが速度に効く）。
+fn compute_origin_range(
     store: &Store,
     origin_index: usize,
     string_set: &HashSet<String>,
     node_id_set: &HashSet<String>,
-) -> Result<(Vec<Vec<ClassResult>>, usize, usize, HashMap<String, usize>), String> {
-    compute_origin_limited(store, origin_index, string_set, node_id_set, usize::MAX)
-}
-
-fn compute_origin_limited(
-    store: &Store,
-    origin_index: usize,
-    string_set: &HashSet<String>,
-    node_id_set: &HashSet<String>,
-    limit_dests: usize,
+    dest_start: usize,
+    dest_end: usize,
 ) -> Result<(Vec<Vec<ClassResult>>, usize, usize, HashMap<String, usize>), String> {
     let origin = &store.meta.nodes[origin_index];
     let graph = store.graph.as_ref();
-    let mut results: Vec<Vec<ClassResult>> = Vec::with_capacity(store.meta.nodes.len());
+    let mut results: Vec<Vec<ClassResult>> = Vec::with_capacity(dest_end - dest_start);
     let mut ok_count = 0usize;
     let mut no_count = 0usize;
     let mut source_counts: HashMap<String, usize> = HashMap::new();
     let progress = std::env::var("RSFARE_PROGRESS").map(|v| v.parse::<usize>().unwrap_or(100)).unwrap_or(0);
     let t_origin = Instant::now();
-    for (dest_idx, dest) in store.meta.nodes.iter().take(limit_dests).enumerate() {
-        if progress > 0 && (dest_idx + 1) % progress == 0 {
+    for (i, dest) in store.meta.nodes[dest_start..dest_end].iter().enumerate() {
+        let dest_idx = dest_start + i;
+        if progress > 0 && (i + 1) % progress == 0 {
             eprintln!(
-                "  {} dest {}/{} elapsed={:.1}s",
+                "  {} dest {}/{} (range {}..{}) elapsed={:.1}s",
                 origin.id,
                 dest_idx + 1,
                 store.meta.nodes.len(),
+                dest_start,
+                dest_end,
                 t_origin.elapsed().as_secs_f64()
             );
         }
@@ -225,6 +253,68 @@ fn compute_origin_limited(
         results.push(per_class);
     }
     Ok((results, ok_count, no_count, source_counts))
+}
+
+/// 宛先レンジ分割の指定を [start, end) に解決する。
+/// --dest-range A:B（end は排他）と --dest-worker-id/--dest-workers
+/// （全宛先を連続レンジに均等分割）のどちらか。指定なし・
+/// dest-workers=1 は全宛先（従来通り、部分シャードにしない）。
+fn resolve_dest_range(
+    opts: &HashMap<String, String>,
+    node_count: usize,
+) -> Result<(usize, usize), String> {
+    let has_range = opts.contains_key("dest-range");
+    let has_workers = opts.contains_key("dest-workers") || opts.contains_key("dest-worker-id");
+    if has_range && has_workers {
+        return Err("--dest-range と --dest-worker-id/--dest-workers は併用できない".into());
+    }
+    if let Some(spec) = opts.get("dest-range") {
+        let (a, b) = spec
+            .split_once(':')
+            .ok_or_else(|| format!("--dest-range は A:B 形式（B は排他）: {spec}"))?;
+        let start: usize = a
+            .trim()
+            .parse()
+            .map_err(|_| format!("--dest-range が不正: {spec}"))?;
+        let end: usize = b
+            .trim()
+            .parse()
+            .map_err(|_| format!("--dest-range が不正: {spec}"))?;
+        if start >= end || end > node_count {
+            return Err(format!(
+                "--dest-range が範囲外: {start}:{end} (nodes={node_count})"
+            ));
+        }
+        return Ok((start, end));
+    }
+    if has_workers {
+        let parse_usize = |key: &str, default: usize| -> Result<usize, String> {
+            match opts.get(key) {
+                None => Ok(default),
+                Some(v) => v
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("--{key} が不正: {v}")),
+            }
+        };
+        let dest_workers = parse_usize("dest-workers", 1)?;
+        let dest_worker_id = parse_usize("dest-worker-id", 0)?;
+        if dest_workers < 1 || dest_worker_id >= dest_workers {
+            return Err("--dest-worker-id/--dest-workers が不正".into());
+        }
+        if dest_workers > node_count {
+            return Err(format!(
+                "--dest-workers {dest_workers} がノード数 {node_count} を超える"
+            ));
+        }
+        // 連続レンジ均等分割（余りは先頭側に1ずつ）
+        let base = node_count / dest_workers;
+        let rem = node_count % dest_workers;
+        let start = dest_worker_id * base + dest_worker_id.min(rem);
+        let len = base + usize::from(dest_worker_id < rem);
+        return Ok((start, start + len));
+    }
+    Ok((0, node_count))
 }
 
 fn cmd_precompute(opts: &HashMap<String, String>) -> i32 {
@@ -262,10 +352,20 @@ fn cmd_precompute(opts: &HashMap<String, String>) -> i32 {
     store.build_proxy_weights();
     let data_version = store.meta.data_version.clone();
     let node_count = store.meta.nodes.len();
+    let (dest_start, dest_end) = match resolve_dest_range(opts, node_count) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    // 全宛先なら従来形式（ファイル名・manifest とも不変）
+    let partial = dest_start != 0 || dest_end != node_count;
     println!(
-        "data_version={data_version} nodes={node_count} dataDir={} outDir={} parallel={parallel} worker={worker_id}/{workers} load={:.1}s",
+        "data_version={data_version} nodes={node_count} dataDir={} outDir={} parallel={parallel} worker={worker_id}/{workers} dest={dest_start}..{dest_end}{} load={:.1}s",
         data_dir.display(),
         out_dir.display(),
+        if partial { " (partial)" } else { "" },
         t_load.elapsed().as_secs_f64()
     );
 
@@ -314,6 +414,11 @@ fn cmd_precompute(opts: &HashMap<String, String>) -> i32 {
     }
 
     let manifest = read_manifests(&out_dir);
+    let want_range: (Option<usize>, Option<usize>) = if partial {
+        (Some(dest_start), Some(dest_end))
+    } else {
+        (None, None)
+    };
     for row in manifest.values() {
         let dv = row.get("dataVersion").and_then(|v| v.as_str()).unwrap_or("");
         if dv != data_version {
@@ -323,11 +428,26 @@ fn cmd_precompute(opts: &HashMap<String, String>) -> i32 {
             );
             return 2;
         }
+        if row_dest_range(row) != want_range {
+            eprintln!(
+                "出力先に別宛先レンジのマニフェストがある: {:?} != {:?}。出力先を宛先レンジごとに分けること: {}",
+                row_dest_range(row),
+                want_range,
+                out_dir.display()
+            );
+            return 2;
+        }
     }
     let done: HashSet<usize> = selected
         .iter()
         .copied()
-        .filter(|i| is_complete(&out_dir, manifest.get(i), &data_version))
+        .filter(|i| {
+            is_complete(
+                &out_dir,
+                manifest.get(&(*i, want_range.0, want_range.1)),
+                &data_version,
+            )
+        })
         .collect();
     let todo: Vec<usize> = selected
         .iter()
@@ -413,23 +533,33 @@ fn cmd_precompute(opts: &HashMap<String, String>) -> i32 {
                 let origin_index = todo[idx];
                 let origin_id = store.meta.nodes[origin_index].id.clone();
                 let t0 = Instant::now();
-                let (results, ok_count, no_count, source_counts) =
-                    compute_origin(&store, origin_index, &string_set, &node_id_set)?;
-                if results.len() != store.meta.nodes.len() {
+                let (results, ok_count, no_count, source_counts) = compute_origin_range(
+                    &store,
+                    origin_index,
+                    &string_set,
+                    &node_id_set,
+                    dest_start,
+                    dest_end,
+                )?;
+                if results.len() != dest_end - dest_start {
                     return Err(format!(
-                        "宛先数がノード数と一致しない: {} != {}（シャードは書かない）",
+                        "宛先数がレンジ長と一致しない: {} != {}（シャードは書かない）",
                         results.len(),
-                        store.meta.nodes.len()
+                        dest_end - dest_start
                     ));
                 }
-                let data = encode_shard(&meta, origin_index, &results)?;
-                let name = shard_file_name(origin_index);
+                let data = encode_shard_range(&meta, origin_index, dest_start, &results)?;
+                let name = if partial {
+                    partial_shard_file_name(origin_index, dest_start, dest_end)
+                } else {
+                    shard_file_name(origin_index)
+                };
                 let tmp = out_dir.join(format!("{name}.tmp-{}-{tid}", std::process::id()));
                 std::fs::write(&tmp, &data).map_err(|e| format!("shard write: {e}"))?;
                 std::fs::rename(&tmp, out_dir.join(&name))
                     .map_err(|e| format!("shard rename: {e}"))?;
                 let elapsed_ms = t0.elapsed().as_millis() as u64;
-                let row = serde_json::json!({
+                let mut row = serde_json::json!({
                     "originIndex": origin_index,
                     "originId": origin_id,
                     "file": name,
@@ -444,6 +574,10 @@ fn cmd_precompute(opts: &HashMap<String, String>) -> i32 {
                     "flags": flags::flags().summary(),
                     "finishedAt": chrono_now_iso(),
                 });
+                if partial {
+                    row["destStart"] = serde_json::json!(dest_start);
+                    row["destEnd"] = serde_json::json!(dest_end);
+                }
                 writeln!(manifest_file, "{row}").map_err(|e| format!("manifest write: {e}"))?;
                 manifest_file.flush().ok();
                 let done_now = completed.fetch_add(1, Ordering::SeqCst) + 1;
@@ -532,6 +666,347 @@ fn load_store_or_exit(data_dir: &Path) -> Option<Store> {
             eprintln!("データ読み込み失敗: {e}");
             None
         }
+    }
+}
+
+/// 部分シャード群を通常シャードへ統合する。
+/// 入力は precompute の出力ディレクトリ群（artifact 展開先）。
+/// 全宛先の行（従来形式）と部分シャードの行を混ぜてよい
+/// （完了済み worker の再利用）。宛先総数と data_version は
+/// in-dirs の meta.bin から読み、全 in-dir で meta.bin が
+/// バイト一致することを要求する。flags / engineVersion が
+/// 全行で一致しない場合は統合しない（混線防止）。
+/// カバレッジ不足の起点は統合せず一覧を出し、終了コード 1
+/// （--allow-incomplete で 0）。統合済み分は書く。
+fn cmd_merge_shards(opts: &HashMap<String, String>, cli_flags: &HashSet<String>) -> i32 {
+    let in_dirs: Vec<PathBuf> = match opts.get("in-dirs") {
+        Some(v) => v
+            .split(',')
+            .map(|s| PathBuf::from(s.trim()))
+            .filter(|p| !p.as_os_str().is_empty())
+            .collect(),
+        None => {
+            eprintln!("--in-dirs dir1,dir2,... が必要");
+            return 2;
+        }
+    };
+    if in_dirs.is_empty() {
+        eprintln!("--in-dirs が空");
+        return 2;
+    }
+    let out_dir = PathBuf::from(
+        opts.get("out-dir")
+            .cloned()
+            .unwrap_or_else(|| "merged-out".into()),
+    );
+    if in_dirs.iter().any(|d| d == &out_dir) {
+        eprintln!("--out-dir は --in-dirs と別にすること");
+        return 2;
+    }
+    let allow_incomplete = cli_flags.contains("allow-incomplete");
+    let origin_filter: Option<HashSet<String>> = opts
+        .get("origins")
+        .map(|v| v.split(',').map(|s| s.trim().to_string()).collect());
+
+    // meta.bin: 全 in-dir でバイト一致を要求（少なくとも1つ必要）
+    let mut meta_bytes: Option<Vec<u8>> = None;
+    for dir in &in_dirs {
+        match std::fs::read(dir.join("meta.bin")) {
+            Ok(b) => match &meta_bytes {
+                None => meta_bytes = Some(b),
+                Some(prev) if *prev != b => {
+                    eprintln!("meta.bin が in-dir 間で一致しない: {}", dir.display());
+                    return 2;
+                }
+                _ => {}
+            },
+            Err(_) => {}
+        }
+    }
+    let meta_bytes = match meta_bytes {
+        Some(b) => b,
+        None => {
+            eprintln!("in-dirs のどこにも meta.bin が無い（宛先総数が分からない）");
+            return 2;
+        }
+    };
+    let (meta_dv, node_count) = match parse_meta_header(&meta_bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("meta.bin 解析失敗: {e}");
+            return 2;
+        }
+    };
+
+    // manifest 行を起点ごとに集める。同一 (起点, レンジ) の重複は
+    // シャードがバイト一致する場合のみ許す（artifact 再取得等）。
+    struct Part {
+        dest_start: usize,
+        dest_end: usize,
+        bytes: Vec<u8>,
+        row: serde_json::Value,
+    }
+    let mut by_origin: HashMap<usize, Vec<Part>> = HashMap::new();
+    let mut origin_ids: HashMap<usize, String> = HashMap::new();
+    let mut global_flags: Option<String> = None;
+    let mut global_engine: Option<String> = None;
+    for dir in &in_dirs {
+        let manifest = read_manifests(dir);
+        if manifest.is_empty() {
+            eprintln!("manifest が無い: {}", dir.display());
+            return 2;
+        }
+        for ((origin_index, ds, de), row) in manifest {
+            let origin_id = row
+                .get("originId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if let Some(filter) = &origin_filter {
+                if !filter.contains(&origin_id) {
+                    continue;
+                }
+            }
+            if row.get("dataVersion").and_then(|v| v.as_str()) != Some(meta_dv.as_str()) {
+                eprintln!(
+                    "dataVersion 不一致: {origin_id} {:?} != meta {meta_dv}",
+                    row.get("dataVersion")
+                );
+                return 2;
+            }
+            if row.get("format").and_then(|v| v.as_str()) != Some("bin") {
+                eprintln!("format が bin でない: {origin_id}");
+                return 2;
+            }
+            let row_flags = row
+                .get("flags")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            match &global_flags {
+                None => global_flags = Some(row_flags),
+                Some(f) if *f != row_flags => {
+                    eprintln!("flags が混在している: {origin_id} {row_flags} != {f}");
+                    return 2;
+                }
+                _ => {}
+            }
+            let row_engine = row
+                .get("engineVersion")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            match &global_engine {
+                None => global_engine = Some(row_engine),
+                Some(e) if *e != row_engine => {
+                    eprintln!("engineVersion が混在している: {origin_id} {row_engine} != {e}");
+                    return 2;
+                }
+                _ => {}
+            }
+            match origin_ids.get(&origin_index) {
+                None => {
+                    origin_ids.insert(origin_index, origin_id.clone());
+                }
+                Some(prev) if *prev != origin_id => {
+                    eprintln!("originIndex {origin_index} に別 originId が混在: {prev} / {origin_id}");
+                    return 2;
+                }
+                _ => {}
+            }
+            let dest_start = ds.unwrap_or(0);
+            let dest_end = de.unwrap_or(node_count);
+            if dest_start >= dest_end || dest_end > node_count {
+                eprintln!("宛先レンジが不正: {origin_id} {dest_start}..{dest_end} (nodes={node_count})");
+                return 2;
+            }
+            let file = match row.get("file").and_then(|v| v.as_str()) {
+                Some(f) => f.to_string(),
+                None => {
+                    eprintln!("manifest に file が無い: {origin_id}");
+                    return 2;
+                }
+            };
+            let bytes = match std::fs::read(dir.join(&file)) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("シャード読み込み失敗: {}/{file}: {e}", dir.display());
+                    return 2;
+                }
+            };
+            if row.get("bytes").and_then(|v| v.as_u64()) != Some(bytes.len() as u64) {
+                eprintln!("manifest bytes と実ファイルが一致しない: {origin_id} {file}");
+                return 2;
+            }
+            match parse_shard(&bytes) {
+                Ok(parsed) => {
+                    if parsed.origin_index != origin_index {
+                        eprintln!(
+                            "シャード内 originIndex 不一致: {origin_id} {} != {origin_index}",
+                            parsed.origin_index
+                        );
+                        return 2;
+                    }
+                    if parsed.data_version != meta_dv {
+                        eprintln!("シャード内 dataVersion 不一致: {origin_id}");
+                        return 2;
+                    }
+                    if parsed.records.len() != dest_end - dest_start {
+                        eprintln!(
+                            "シャード内 destCount 不一致: {origin_id} {} != レンジ長 {}",
+                            parsed.records.len(),
+                            dest_end - dest_start
+                        );
+                        return 2;
+                    }
+                }
+                Err(e) => {
+                    eprintln!("シャード解析失敗: {origin_id} {file}: {e}");
+                    return 2;
+                }
+            }
+            let ok = row.get("okCount").and_then(|v| v.as_u64()).unwrap_or(0);
+            let no = row.get("noAnswerCount").and_then(|v| v.as_u64()).unwrap_or(0);
+            if ok + no != ((dest_end - dest_start) * 5) as u64 {
+                eprintln!(
+                    "okCount+noAnswerCount が宛先数×5 と一致しない: {origin_id} {ok}+{no} != {}",
+                    (dest_end - dest_start) * 5
+                );
+                return 2;
+            }
+            let parts = by_origin.entry(origin_index).or_default();
+            if let Some(existing) = parts
+                .iter()
+                .find(|p| p.dest_start == dest_start && p.dest_end == dest_end)
+            {
+                if existing.bytes != bytes {
+                    eprintln!(
+                        "同一レンジの部分シャードが食い違う: {origin_id} {dest_start}..{dest_end}"
+                    );
+                    return 2;
+                }
+                continue; // バイト一致の重複は1つに畳む
+            }
+            parts.push(Part {
+                dest_start,
+                dest_end,
+                bytes,
+                row,
+            });
+        }
+    }
+    if by_origin.is_empty() {
+        eprintln!("統合対象の起点が無い");
+        return 2;
+    }
+    if let Err(e) = std::fs::create_dir_all(&out_dir) {
+        eprintln!("out-dir 作成失敗: {e}");
+        return 1;
+    }
+    {
+        let tmp = out_dir.join(format!("meta.bin.tmp-{}", std::process::id()));
+        if std::fs::write(&tmp, &meta_bytes).is_err()
+            || std::fs::rename(&tmp, out_dir.join("meta.bin")).is_err()
+        {
+            eprintln!("meta.bin 書き込み失敗");
+            return 1;
+        }
+    }
+
+    let mut origin_indices: Vec<usize> = by_origin.keys().copied().collect();
+    origin_indices.sort_unstable();
+    let mut merged_rows: Vec<String> = Vec::new();
+    let mut incomplete: Vec<String> = Vec::new();
+    if let Some(filter) = &origin_filter {
+        let found: HashSet<&String> = origin_ids.values().collect();
+        for id in filter {
+            if !found.contains(id) {
+                incomplete.push(format!("{id}: manifest に無い"));
+            }
+        }
+    }
+    for origin_index in origin_indices {
+        let origin_id = origin_ids[&origin_index].clone();
+        let parts = &by_origin[&origin_index];
+        let part_refs: Vec<(usize, &[u8])> = parts
+            .iter()
+            .map(|p| (p.dest_start, p.bytes.as_slice()))
+            .collect();
+        let merged = match merge_shard_parts(&part_refs, node_count) {
+            Ok(m) => m,
+            Err(e) => {
+                let ranges: Vec<String> = parts
+                    .iter()
+                    .map(|p| format!("{}..{}", p.dest_start, p.dest_end))
+                    .collect();
+                incomplete.push(format!("{origin_id} (idx={origin_index}): {e} [{}]", ranges.join(",")));
+                continue;
+            }
+        };
+        let name = shard_file_name(origin_index);
+        let tmp = out_dir.join(format!("{name}.tmp-{}", std::process::id()));
+        if std::fs::write(&tmp, &merged).is_err()
+            || std::fs::rename(&tmp, out_dir.join(&name)).is_err()
+        {
+            eprintln!("シャード書き込み失敗: {name}");
+            return 1;
+        }
+        let mut ok_count = 0u64;
+        let mut no_count = 0u64;
+        let mut elapsed_ms = 0u64;
+        let mut source_counts: HashMap<String, u64> = HashMap::new();
+        for p in parts {
+            ok_count += p.row.get("okCount").and_then(|v| v.as_u64()).unwrap_or(0);
+            no_count += p
+                .row
+                .get("noAnswerCount")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            elapsed_ms += p.row.get("elapsedMs").and_then(|v| v.as_u64()).unwrap_or(0);
+            if let Some(sc) = p.row.get("sourceCounts").and_then(|v| v.as_object()) {
+                for (k, v) in sc {
+                    *source_counts.entry(k.clone()).or_insert(0) += v.as_u64().unwrap_or(0);
+                }
+            }
+        }
+        let row = serde_json::json!({
+            "originIndex": origin_index,
+            "originId": origin_id,
+            "file": name,
+            "format": "bin",
+            "bytes": merged.len(),
+            "okCount": ok_count,
+            "noAnswerCount": no_count,
+            "sourceCounts": source_counts,
+            "elapsedMs": elapsed_ms,
+            "dataVersion": meta_dv,
+            "engineVersion": global_engine.clone().unwrap_or_default(),
+            "flags": global_flags.clone().unwrap_or_default(),
+            "finishedAt": chrono_now_iso(),
+            "mergedFromParts": parts.len(),
+        });
+        merged_rows.push(row.to_string());
+    }
+    let manifest_path = out_dir.join("manifest-merged.jsonl");
+    let tmp = out_dir.join(format!("manifest-merged.jsonl.tmp-{}", std::process::id()));
+    let text = merged_rows.join("\n") + if merged_rows.is_empty() { "" } else { "\n" };
+    if std::fs::write(&tmp, text).is_err() || std::fs::rename(&tmp, &manifest_path).is_err() {
+        eprintln!("manifest-merged.jsonl 書き込み失敗");
+        return 1;
+    }
+    println!(
+        "merge-shards: 統合 {} 起点 / 不完全 {} 起点 (nodes={node_count} data_version={meta_dv} out={})",
+        merged_rows.len(),
+        incomplete.len(),
+        out_dir.display()
+    );
+    for line in &incomplete {
+        eprintln!("不完全: {line}");
+    }
+    if incomplete.is_empty() || allow_incomplete {
+        0
+    } else {
+        1
     }
 }
 
@@ -780,13 +1255,41 @@ fn cmd_bench_origin(opts: &HashMap<String, String>) -> i32 {
         .get("limit-dests")
         .and_then(|v| v.parse().ok())
         .unwrap_or(usize::MAX);
+    // --dest-range A:B / --dest-worker-id/--dest-workers で宛先を絞れる
+    // （重い起点の部分実測・フラグ切り分け用）。--limit-dests と併用不可。
+    let node_count = store.meta.nodes.len();
+    let (dest_start, dest_end) = if opts.contains_key("dest-range")
+        || opts.contains_key("dest-workers")
+        || opts.contains_key("dest-worker-id")
+    {
+        if opts.contains_key("limit-dests") {
+            eprintln!("--limit-dests と宛先レンジ指定は併用できない");
+            return 2;
+        }
+        match resolve_dest_range(opts, node_count) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("{e}");
+                return 2;
+            }
+        }
+    } else {
+        (0, limit_dests.min(node_count))
+    };
     let t0 = Instant::now();
-    match compute_origin_limited(&store, origin_index, &string_set, &node_id_set, limit_dests) {
+    match compute_origin_range(
+        &store,
+        origin_index,
+        &string_set,
+        &node_id_set,
+        dest_start,
+        dest_end,
+    ) {
         Ok((results, ok, no, sources)) => {
             let elapsed = t0.elapsed().as_secs_f64();
-            let shard = encode_shard(&meta, origin_index, &results).unwrap();
+            let shard = encode_shard_range(&meta, origin_index, dest_start, &results).unwrap();
             println!(
-                "bench-origin {origin_id} idx={origin_index} dest={} ok={ok} no={no} sources={sources:?} shard={} bytes elapsed={elapsed:.2}s",
+                "bench-origin {origin_id} idx={origin_index} dest={dest_start}..{dest_end} ({}) ok={ok} no={no} sources={sources:?} shard={} bytes elapsed={elapsed:.2}s",
                 results.len(),
                 shard.len()
             );
@@ -989,10 +1492,10 @@ fn cmd_fare(positional: &[String], opts: &HashMap<String, String>) -> i32 {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
-        eprintln!("usage: rsfare <precompute|verify-vectors|bench-origin|fare|fare-batch> [options] [--flags name=on,other=off]");
+        eprintln!("usage: rsfare <precompute|merge-shards|verify-vectors|bench-origin|fare|fare-batch> [options] [--flags name=on,other=off]");
         std::process::exit(2);
     }
-    let (positional, opts, _flags) = parse_args(&args[1..]);
+    let (positional, opts, cli_flags) = parse_args(&args[1..]);
     // フラグはエンジンが触れる前に確定させる（CLI > 環境変数 > 既定）。
     if let Some(spec) = opts.get("flags") {
         if let Err(e) = flags::set_cli_flags(spec) {
@@ -1003,6 +1506,7 @@ fn main() {
     eprintln!("flags: {}", flags::flags().summary());
     let code = match args[0].as_str() {
         "precompute" => cmd_precompute(&opts),
+        "merge-shards" => cmd_merge_shards(&opts, &cli_flags),
         "verify-vectors" => cmd_verify_vectors(&opts),
         "bench-origin" => cmd_bench_origin(&opts),
         "fare" => cmd_fare(&positional, &opts),
@@ -1013,4 +1517,69 @@ fn main() {
         }
     };
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod dest_range_tests {
+    use super::*;
+
+    fn opts(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn default_and_single_worker_are_full() {
+        assert_eq!(resolve_dest_range(&opts(&[]), 2685).unwrap(), (0, 2685));
+        assert_eq!(
+            resolve_dest_range(&opts(&[("dest-workers", "1"), ("dest-worker-id", "0")]), 2685)
+                .unwrap(),
+            (0, 2685)
+        );
+    }
+
+    #[test]
+    fn workers_partition_covers_without_gap() {
+        for n in [2usize, 4, 8, 16, 7] {
+            let mut expect = 0;
+            for i in 0..n {
+                let (s, e) = resolve_dest_range(
+                    &opts(&[
+                        ("dest-workers", &n.to_string()),
+                        ("dest-worker-id", &i.to_string()),
+                    ]),
+                    2685,
+                )
+                .unwrap();
+                assert_eq!(s, expect, "n={n} i={i} に隙間/重なり");
+                assert!(e > s);
+                expect = e;
+            }
+            assert_eq!(expect, 2685);
+        }
+    }
+
+    #[test]
+    fn range_and_invalid_specs() {
+        assert_eq!(
+            resolve_dest_range(&opts(&[("dest-range", "100:200")]), 2685).unwrap(),
+            (100, 200)
+        );
+        assert!(resolve_dest_range(&opts(&[("dest-range", "200:100")]), 2685).is_err());
+        assert!(resolve_dest_range(&opts(&[("dest-range", "0:2686")]), 2685).is_err());
+        assert!(resolve_dest_range(&opts(&[("dest-range", "0-100")]), 2685).is_err());
+        assert!(resolve_dest_range(
+            &opts(&[("dest-range", "0:100"), ("dest-workers", "2")]),
+            2685
+        )
+        .is_err());
+        assert!(resolve_dest_range(
+            &opts(&[("dest-workers", "4"), ("dest-worker-id", "4")]),
+            2685
+        )
+        .is_err());
+        assert!(resolve_dest_range(&opts(&[("dest-workers", "abc")]), 2685).is_err());
+    }
 }

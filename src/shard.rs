@@ -347,9 +347,27 @@ fn write_class_result(
     Ok(())
 }
 
+// 通常シャード（全宛先）のエンコード。本体は encode_shard_range で、
+// こちらは形式の基準としてテストと将来の呼び出し用に残す。
+#[allow(dead_code)]
 pub fn encode_shard(
     meta: &PrecomputeMeta,
     origin_index: usize,
+    results: &[Vec<ClassResult>],
+) -> Result<Vec<u8>, String> {
+    encode_shard_range(meta, origin_index, 0, results)
+}
+
+/// 宛先レンジ [dest_start, dest_start + results.len()) の部分シャード。
+/// 形式は通常シャードと同一（ヘッダの destCount はレンジ長）で、
+/// レコードは宛先ごとに独立なため、レンジを隙間なく並べれば
+/// `merge_shard_parts` で通常シャードにバイト一致で戻せる。
+/// レンジ開始位置自体は形式に含まれないので、manifest 側
+/// （destStart/destEnd）に必ず記録すること。
+pub fn encode_shard_range(
+    meta: &PrecomputeMeta,
+    origin_index: usize,
+    dest_start: usize,
     results: &[Vec<ClassResult>],
 ) -> Result<Vec<u8>, String> {
     let origin = meta.nodes.get(origin_index).ok_or_else(|| {
@@ -358,16 +376,18 @@ pub fn encode_shard(
             meta.nodes.len()
         )
     })?;
-    if results.len() > meta.nodes.len() {
+    if dest_start + results.len() > meta.nodes.len() {
         return Err(format!(
-            "shard: destCount {} exceeds node count {}",
-            results.len(),
+            "shard: dest range {}..{} exceeds node count {}",
+            dest_start,
+            dest_start + results.len(),
             meta.nodes.len()
         ));
     }
     let from_id = origin.id.clone();
     let mut record_bytes: Vec<Vec<u8>> = Vec::with_capacity(results.len());
-    for (dest_index, classes) in results.iter().enumerate() {
+    for (i, classes) in results.iter().enumerate() {
+        let dest_index = dest_start + i;
         if classes.len() != CLASS_COUNT {
             return Err(format!(
                 "shard: results[{dest_index}] must have {CLASS_COUNT} class results, got {}",
@@ -481,4 +501,304 @@ pub fn validate_encodable(
         }
     }
     None
+}
+
+/// シャード（通常・部分共通）のヘッダとレコード列。
+pub struct ParsedShard<'a> {
+    pub origin_index: usize,
+    pub data_version: String,
+    /// 宛先ごとのレコードバイト列（オフセット表の順）。
+    pub records: Vec<&'a [u8]>,
+}
+
+fn read_u16(b: &[u8], pos: usize) -> Result<u16, String> {
+    b.get(pos..pos + 2)
+        .map(|s| u16::from_le_bytes([s[0], s[1]]))
+        .ok_or_else(|| "shard: truncated (u16)".to_string())
+}
+
+fn read_u32(b: &[u8], pos: usize) -> Result<u32, String> {
+    b.get(pos..pos + 4)
+        .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+        .ok_or_else(|| "shard: truncated (u32)".to_string())
+}
+
+/// シャードを検証しつつ分解する。オフセット表が単調で、レコード列が
+/// ファイル末尾まで隙間なく並んでいることを要求する（統合で
+/// バイト一致を保証するための前提）。
+pub fn parse_shard(bytes: &[u8]) -> Result<ParsedShard<'_>, String> {
+    if bytes.len() < 4 + 2 + 4 + 4 + 2 || &bytes[0..4] != b"RSPS" {
+        return Err("shard: bad magic (RSPS でない)".to_string());
+    }
+    let version = read_u16(bytes, 4)?;
+    if version != FORMAT_VERSION {
+        return Err(format!("shard: unsupported format version {version}"));
+    }
+    let origin_index = read_u32(bytes, 6)? as usize;
+    let dest_count = read_u32(bytes, 10)? as usize;
+    let dv_len = read_u16(bytes, 14)? as usize;
+    let dv_end = 16 + dv_len;
+    let data_version = bytes
+        .get(16..dv_end)
+        .ok_or_else(|| "shard: truncated (data_version)".to_string())
+        .and_then(|s| {
+            std::str::from_utf8(s)
+                .map(|v| v.to_string())
+                .map_err(|_| "shard: data_version が UTF-8 でない".to_string())
+        })?;
+    let table_start = dv_end;
+    let records_start = table_start + dest_count * 4;
+    if records_start > bytes.len() {
+        return Err("shard: truncated (offset table)".to_string());
+    }
+    let mut offsets: Vec<usize> = Vec::with_capacity(dest_count);
+    for i in 0..dest_count {
+        offsets.push(read_u32(bytes, table_start + i * 4)? as usize);
+    }
+    if dest_count > 0 && offsets[0] != records_start {
+        return Err(format!(
+            "shard: first offset {} != records start {records_start}",
+            offsets[0]
+        ));
+    }
+    let mut records: Vec<&[u8]> = Vec::with_capacity(dest_count);
+    for i in 0..dest_count {
+        let start = offsets[i];
+        let end = if i + 1 < dest_count {
+            offsets[i + 1]
+        } else {
+            bytes.len()
+        };
+        if start > end || end > bytes.len() {
+            return Err(format!(
+                "shard: record {i} offset range {start}..{end} が不正 (len {})",
+                bytes.len()
+            ));
+        }
+        records.push(&bytes[start..end]);
+    }
+    Ok(ParsedShard {
+        origin_index,
+        data_version,
+        records,
+    })
+}
+
+/// 部分シャード群（dest_start, bytes）を通常シャードへ統合する。
+/// 全パートが同一起点・同一 data_version で、レンジが 0 から
+/// expected_total まで隙間・重なりなく覆うことを要求する。
+/// レコードは宛先独立でオフセット表は決定的なため、結果は
+/// 分割せず計算したシャードとバイト一致する。
+pub fn merge_shard_parts(
+    parts: &[(usize, &[u8])],
+    expected_total: usize,
+) -> Result<Vec<u8>, String> {
+    if parts.is_empty() {
+        return Err("merge: パートが無い".to_string());
+    }
+    let mut sorted: Vec<(usize, ParsedShard)> = Vec::with_capacity(parts.len());
+    for (dest_start, bytes) in parts {
+        sorted.push((*dest_start, parse_shard(bytes)?));
+    }
+    sorted.sort_by_key(|(dest_start, _)| *dest_start);
+    let origin_index = sorted[0].1.origin_index;
+    let data_version = sorted[0].1.data_version.clone();
+    let mut expect_start = 0usize;
+    let mut record_bytes: Vec<&[u8]> = Vec::with_capacity(expected_total);
+    for (dest_start, part) in &sorted {
+        if part.origin_index != origin_index {
+            return Err(format!(
+                "merge: 起点が混在している ({} と {})",
+                origin_index, part.origin_index
+            ));
+        }
+        if part.data_version != data_version {
+            return Err(format!(
+                "merge: data_version が混在している ({data_version} と {})",
+                part.data_version
+            ));
+        }
+        if *dest_start != expect_start {
+            return Err(format!(
+                "merge: レンジに隙間/重なりがある (期待 destStart={expect_start}, 実際 {dest_start})"
+            ));
+        }
+        expect_start += part.records.len();
+        record_bytes.extend(part.records.iter().copied());
+    }
+    if expect_start != expected_total {
+        return Err(format!(
+            "merge: 宛先総数が一致しない ({expect_start} != 期待 {expected_total})"
+        ));
+    }
+    let mut header = Writer::new();
+    header.ascii("RSPS");
+    header.u16(FORMAT_VERSION);
+    header.u32(origin_index as u32);
+    header.u32(expected_total as u32);
+    header.str16(&data_version)?;
+    let header_bytes = header.buf.len() + expected_total * 4;
+    let mut w = Writer::new();
+    w.bytes(&header.buf);
+    let mut offset = header_bytes;
+    for rec in &record_bytes {
+        w.u32(offset as u32);
+        offset += rec.len();
+    }
+    for rec in &record_bytes {
+        w.bytes(rec);
+    }
+    Ok(w.buf)
+}
+
+/// meta.bin から (data_version, ノード数) を読む（統合時の宛先総数確認用）。
+pub fn parse_meta_header(bytes: &[u8]) -> Result<(String, usize), String> {
+    if bytes.len() < 4 + 2 + 2 || &bytes[0..4] != b"RSPM" {
+        return Err("meta: bad magic (RSPM でない)".to_string());
+    }
+    let version = read_u16(bytes, 4)?;
+    if version != FORMAT_VERSION {
+        return Err(format!("meta: unsupported format version {version}"));
+    }
+    let mut pos = 6usize;
+    let dv_len = read_u16(bytes, pos)? as usize;
+    pos += 2;
+    let data_version = bytes
+        .get(pos..pos + dv_len)
+        .ok_or_else(|| "meta: truncated (data_version)".to_string())
+        .and_then(|s| {
+            std::str::from_utf8(s)
+                .map(|v| v.to_string())
+                .map_err(|_| "meta: data_version が UTF-8 でない".to_string())
+        })?;
+    pos += dv_len;
+    let string_count = read_u32(bytes, pos)? as usize;
+    pos += 4;
+    for _ in 0..string_count {
+        let len = read_u16(bytes, pos)? as usize;
+        pos += 2 + len;
+        if pos > bytes.len() {
+            return Err("meta: truncated (string table)".to_string());
+        }
+    }
+    let node_count = read_u32(bytes, pos)? as usize;
+    Ok((data_version, node_count))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::FareSet;
+
+    fn test_meta(n: usize) -> PrecomputeMeta {
+        let nodes: Vec<NodeMeta> = (0..n)
+            .map(|i| NodeMeta {
+                id: format!("N{i:02}"),
+                name: format!("node{i}"),
+                route: "R".to_string(),
+                route_name: "route".to_string(),
+                company: "C".to_string(),
+                kind: "ic".to_string(),
+                lat: None,
+                lon: None,
+                entry: None,
+                exit: None,
+                entry_dir: None,
+                exit_dir: None,
+                entry_etc_dir: None,
+                exit_etc_dir: None,
+                ord_group: None,
+                ord: None,
+                access: None,
+                blocked_to: Vec::new(),
+                blocked_from: Vec::new(),
+            })
+            .collect();
+        build_meta("test-v1", &nodes, &[]).unwrap()
+    }
+
+    fn ok_result(dest: usize) -> ClassResult {
+        ClassResult::Ok {
+            source: "computed",
+            fares: FareSet {
+                normal: Some((dest as f64 + 1.0) * 100.0),
+                etc: Some((dest as f64 + 1.0) * 90.0),
+                midnight: None,
+                holiday: None,
+            },
+            distance_km: Some(dest as f64 + 0.5),
+            passed: vec![(format!("N{dest:02}"), format!("node{dest}"))],
+            breakdown: vec![BreakdownRow {
+                route_id: "R".to_string(),
+                route_name: "route".to_string(),
+                company_id: "C".to_string(),
+                km: dest as f64 + 0.5,
+                fare_share: (dest as f64 + 1.0) * 100.0,
+            }],
+        }
+    }
+
+    fn results(n: usize) -> Vec<Vec<ClassResult>> {
+        (0..n)
+            .map(|d| {
+                if d % 3 == 2 {
+                    vec![
+                        ClassResult::Err {
+                            reason: format!("exit_not_allowed: N{d:02}"),
+                        };
+                        CLASS_COUNT
+                    ]
+                } else {
+                    vec![ok_result(d); CLASS_COUNT]
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn split_merge_is_byte_identical() {
+        let meta = test_meta(10);
+        let all = results(10);
+        let full = encode_shard(&meta, 0, &all).unwrap();
+        // 3分割（不均等レンジ、順序もシャッフルして渡す）
+        let p1 = encode_shard_range(&meta, 0, 0, &all[0..4]).unwrap();
+        let p2 = encode_shard_range(&meta, 0, 4, &all[4..7]).unwrap();
+        let p3 = encode_shard_range(&meta, 0, 7, &all[7..10]).unwrap();
+        let merged = merge_shard_parts(&[(7, &p3), (0, &p1), (4, &p2)], 10).unwrap();
+        assert_eq!(merged, full, "統合結果が通常シャードとバイト一致しない");
+        // 単一パート（全宛先）もそのまま通る
+        let merged1 = merge_shard_parts(&[(0, &full)], 10).unwrap();
+        assert_eq!(merged1, full);
+    }
+
+    #[test]
+    fn merge_rejects_gap_overlap_and_short_total() {
+        let meta = test_meta(10);
+        let all = results(10);
+        let p1 = encode_shard_range(&meta, 0, 0, &all[0..4]).unwrap();
+        let p3 = encode_shard_range(&meta, 0, 7, &all[7..10]).unwrap();
+        assert!(merge_shard_parts(&[(0, &p1), (7, &p3)], 10).is_err(), "隙間");
+        let p2 = encode_shard_range(&meta, 0, 4, &all[4..10]).unwrap();
+        assert!(
+            merge_shard_parts(&[(0, &p1), (4, &p2)], 9).is_err(),
+            "総数不一致"
+        );
+        let overlap = encode_shard_range(&meta, 0, 3, &all[3..10]).unwrap();
+        assert!(
+            merge_shard_parts(&[(0, &p1), (3, &overlap)], 10).is_err(),
+            "重なり"
+        );
+        // 別起点の混入
+        let other = encode_shard_range(&meta, 1, 4, &all[4..10]).unwrap();
+        assert!(merge_shard_parts(&[(0, &p1), (4, &other)], 10).is_err());
+    }
+
+    #[test]
+    fn parse_meta_header_roundtrip() {
+        let meta = test_meta(7);
+        let bytes = encode_meta(&meta).unwrap();
+        let (dv, nodes) = parse_meta_header(&bytes).unwrap();
+        assert_eq!(dv, "test-v1");
+        assert_eq!(nodes, 7);
+    }
 }

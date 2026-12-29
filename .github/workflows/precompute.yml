@@ -4,6 +4,14 @@ name: Precompute shards
 # GitHub Actions のマトリックス並列で実行し、シャードを artifact で回収する。
 # 入力データは data/api-data-<data_version>.tar.gz（kv_meta + kv_shards）。
 # デプロイ・R2アップロードはここでは行わない。
+#
+# 宛先レンジ分割（dest_workers_total > 1）: 各ジョブは担当起点 ×
+# 宛先レンジ [dest_start, dest_end) の部分シャードを出す。回収後に
+# `rsfare merge-shards --in-dirs <展開先...> --out-dir <統合先>` で
+# 通常シャードに戻す（バイト一致）。matrix は worker × dest_worker の
+# 直積で、GitHub の matrix 上限 256 ジョブ/dispatch を超えないこと
+# （超える場合は workers / dest_workers を部分指定して複数回 dispatch）。
+# 例: workers_total=32, dest_workers_total=8 → 256ジョブ。
 
 on:
   workflow_dispatch:
@@ -29,6 +37,14 @@ on:
         description: "エンジンフラグ（name=on,other=off 形式、空=既定。src/flags.rs）"
         type: string
         default: ""
+      dest_workers_total:
+        description: "full時の宛先レンジ総分割数（1=分割なし・従来通り。部分シャードは merge-shards で統合）"
+        type: string
+        default: "1"
+      dest_workers:
+        description: "full時に実行するdest worker id（JSON配列、再実行時は部分指定可）"
+        type: string
+        default: "[0]"
 
 jobs:
   sample:
@@ -71,6 +87,7 @@ jobs:
       fail-fast: false
       matrix:
         worker: ${{ fromJSON(inputs.workers) }}
+        dest_worker: ${{ fromJSON(inputs.dest_workers) }}
     steps:
       - uses: actions/checkout@v4
       - name: Extract input data
@@ -79,20 +96,21 @@ jobs:
           tar xzf "data/api-data-${{ inputs.data_version }}.tar.gz" -C api-data
       - name: Build
         run: cargo build --release
-      - name: Precompute worker ${{ matrix.worker }}
+      - name: Precompute worker ${{ matrix.worker }} dest ${{ matrix.dest_worker }}
         env:
           FLAGS_INPUT: ${{ inputs.flags }}
         run: |
-          echo "worker ${{ matrix.worker }} / ${{ inputs.workers_total }}"
+          echo "worker ${{ matrix.worker }} / ${{ inputs.workers_total }} dest ${{ matrix.dest_worker }} / ${{ inputs.dest_workers_total }}"
           echo "flags: ${FLAGS_INPUT:-（既定）}"
           time ./target/release/rsfare precompute \
             --data-dir api-data --out-dir out --parallel 4 \
             --flags "$FLAGS_INPUT" \
-            --worker-id ${{ matrix.worker }} --workers ${{ inputs.workers_total }}
+            --worker-id ${{ matrix.worker }} --workers ${{ inputs.workers_total }} \
+            --dest-worker-id ${{ matrix.dest_worker }} --dest-workers ${{ inputs.dest_workers_total }}
           ls out | wc -l; du -sh out; cat out/manifest-*.jsonl | wc -l
       - uses: actions/upload-artifact@v4
         with:
-          name: shards-${{ inputs.data_version }}-w${{ matrix.worker }}
+          name: shards-${{ inputs.data_version }}-w${{ matrix.worker }}${{ inputs.dest_workers_total != '1' && format('-d{0}', matrix.dest_worker) || '' }}
           path: out/
           compression-level: 0
           retention-days: 14
