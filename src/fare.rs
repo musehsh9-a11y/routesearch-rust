@@ -2340,13 +2340,51 @@ fn structural_violation(
             _ => expanded.push((v.clone(), i + 1)),
         }
     }
+    if crate::flags::flags().rule_a_twin {
+        // 代替案1: 双子群を同一視し、連続する同一視ノードを畳む。
+        // 跳躍hop展開が双子ノード（同一地点の別表記）への
+        // ping-pong を見かけの再訪として検出するのを防ぐ。
+        // 規則A本来の対象（kv leg内部で実際にICへ戻る折り返し）は
+        // 同一視後も再訪として残る。
+        let canon = twin_cluster_canonical(g);
+        let canon_of = |n: &str| canon.get(n).cloned().unwrap_or_else(|| n.to_string());
+        let mut collapsed: Vec<(String, usize)> = Vec::new();
+        for (node, pos) in &expanded {
+            let c = canon_of(node);
+            if collapsed.last().map(|(n, _)| n.as_str()) == Some(c.as_str()) {
+                continue;
+            }
+            collapsed.push((c, *pos));
+        }
+        let endpoints = (canon_of(from_id), canon_of(to_id));
+        return revisit_check(store, g, from_id, to_id, path, &collapsed, Some(&endpoints));
+    }
+    revisit_check(store, g, from_id, to_id, path, &expanded, None)
+}
+
+/// 規則Aの再訪判定本体。expanded は (ノード, 経路内位置) 列。
+/// endpoints は同一視後の端点（rule_a_twin のみ。Noneなら from/to そのもの）。
+fn revisit_check(
+    store: &Store,
+    g: &Graph,
+    from_id: &str,
+    to_id: &str,
+    path: &[String],
+    expanded: &[(String, usize)],
+    endpoints: Option<&(String, String)>,
+) -> Option<(usize, &'static str)> {
+    let _ = path;
+    let (ep_from, ep_to) = match endpoints {
+        Some((a, b)) => (a.as_str(), b.as_str()),
+        None => (from_id, to_id),
+    };
     let mut seen: HashSet<&str> = HashSet::new();
     for (idx, (node, pos)) in expanded.iter().enumerate() {
         if idx > 0 && expanded[idx - 1].0 == *node {
             continue;
         }
         if !seen.insert(node.as_str()) {
-            if node == from_id || node == to_id {
+            if node == ep_from || node == ep_to {
                 continue;
             }
             // JCT・接続ノードだけの再訪は免除する。一般出入が無く
@@ -2366,6 +2404,57 @@ fn structural_violation(
         }
     }
     None
+}
+
+/// 双子群（0km・route空の辺で結ばれたノード群）の代表元表。
+/// 代表元は辞書順最小で決定的。相模湖東チェーンの0.0km辺は
+/// route付きなので同一視しない（flip_trace 実測: 178群・371ノード）。
+fn twin_cluster_canonical(
+    graph: &Graph,
+) -> std::rc::Rc<HashMap<String, String, FxBuildHasher>> {
+    use std::cell::RefCell;
+    thread_local! {
+        static TWIN_CACHE: RefCell<HashMap<u64, std::rc::Rc<HashMap<String, String, FxBuildHasher>>, FxBuildHasher>> =
+            RefCell::new(HashMap::default());
+    }
+    let gid = graph.graph_id();
+    if let Some(hit) = TWIN_CACHE.with(|c| c.borrow().get(&gid).cloned()) {
+        return hit;
+    }
+    let mut parent: HashMap<String, String, FxBuildHasher> = HashMap::default();
+    fn find(parent: &mut HashMap<String, String, FxBuildHasher>, x: &str) -> String {
+        let p = parent.get(x).cloned().unwrap_or_else(|| x.to_string());
+        if p == x {
+            return p;
+        }
+        let r = find(parent, &p);
+        parent.insert(x.to_string(), r.clone());
+        r
+    }
+    for (u, entries) in &graph.adj {
+        for e in entries {
+            if e.km == 0.0 && e.route.is_empty() {
+                let (ru, rv) = (find(&mut parent, u), find(&mut parent, &e.to));
+                if ru != rv {
+                    let (keep, drop) = if ru < rv { (ru, rv) } else { (rv, ru) };
+                    parent.insert(drop, keep);
+                }
+            }
+        }
+    }
+    let mut map: HashMap<String, String, FxBuildHasher> = HashMap::default();
+    let keys: Vec<String> = parent.keys().cloned().collect();
+    for k in keys {
+        let r = find(&mut parent, &k);
+        if r != k {
+            map.insert(k, r);
+        }
+    }
+    let rc = std::rc::Rc::new(map);
+    TWIN_CACHE.with(|c| {
+        c.borrow_mut().insert(gid, rc.clone());
+    });
+    rc
 }
 
 /// 同一路線（route, ord_group）のノード列（ord 昇順、メモ化）。
@@ -5487,20 +5576,75 @@ fn kv_explore(
         (from_id, if b_prime_aware { start_state_id } else { 0 }),
         0,
     );
+    // 双子同時ban（twin_ban）: ban辺の終点を双子群代表元へ寄せた集合。
+    let twin_canon = if crate::flags::flags().twin_ban && !banned.is_empty() {
+        graph.map(|g| twin_cluster_canonical(g))
+    } else {
+        None
+    };
+    let banned_canon: HashSet<String> = match &twin_canon {
+        Some(canon) => banned
+            .iter()
+            .map(|b| match b.rsplit_once('>') {
+                Some((head, tail)) => format!(
+                    "{head}>{}",
+                    canon.get(tail).map(|s| s.as_str()).unwrap_or(tail)
+                ),
+                None => b.clone(),
+            })
+            .collect(),
+        None => HashSet::new(),
+    };
+    // 同点正規化の救済段限定（tie_rescue）: banned再試行探索
+    // （banned非空）でのみ heap 同点を (dist, ノード, 状態) の
+    // 決定的順序で処理する。通常段・キャッシュ木（banned空）は
+    // 従来どおり dist のみで比較し、答えは不変。
+    let tie_active = crate::flags::flags().tie_rescue && !banned.is_empty();
+    let heap_less = |a: &(f64, u32),
+                     b: &(f64, u32),
+                     entries: &[Entry],
+                     node_ids: &[String],
+                     state_ids: &[String]|
+     -> bool {
+        if a.0 != b.0 {
+            return a.0 < b.0;
+        }
+        if !tie_active {
+            return false;
+        }
+        let ea = &entries[a.1 as usize];
+        let eb = &entries[b.1 as usize];
+        let na = &node_ids[ea.node as usize];
+        let nb = &node_ids[eb.node as usize];
+        if na != nb {
+            return na < nb;
+        }
+        let sa = &state_ids[ea.state as usize];
+        let sb = &state_ids[eb.state as usize];
+        if sa != sb {
+            return sa < sb;
+        }
+        a.1 < b.1
+    };
     let mut heap: Vec<(f64, u32)> = Vec::new();
-    let heap_push = |heap: &mut Vec<(f64, u32)>, d: f64, v: u32| {
+    let heap_push = |heap: &mut Vec<(f64, u32)>,
+                     entries: &[Entry],
+                     node_ids: &[String],
+                     state_ids: &[String],
+                     d: f64,
+                     v: u32| {
         heap.push((d, v));
         let mut i = heap.len() - 1;
         while i > 0 {
             let p = (i - 1) >> 1;
-            if heap[p].0 <= heap[i].0 {
+            if !heap_less(&heap[i], &heap[p], entries, node_ids, state_ids) {
                 break;
             }
             heap.swap(p, i);
             i = p;
         }
     };
-    heap_push(&mut heap, 0.0, 0);
+    heap_push(&mut heap, &entries, &node_ids, &state_ids, 0.0, 0);
     let mut pops: i64 = 0;
     let mut relaxations: i64 = 0;
     let mut first_pop: HashMap<u32, u32, FxBuildHasher> = HashMap::default();
@@ -5514,10 +5658,14 @@ fn kv_explore(
                 let l = 2 * i + 1;
                 let r = l + 1;
                 let mut s = i;
-                if l < heap.len() && heap[l].0 < heap[s].0 {
+                if l < heap.len()
+                    && heap_less(&heap[l], &heap[s], &entries, &node_ids, &state_ids)
+                {
                     s = l;
                 }
-                if r < heap.len() && heap[r].0 < heap[s].0 {
+                if r < heap.len()
+                    && heap_less(&heap[r], &heap[s], &entries, &node_ids, &state_ids)
+                {
                     s = r;
                 }
                 if s == i {
@@ -5573,7 +5721,17 @@ fn kv_explore(
             // FIX69: 圧縮段で落ちた辺は再試行では使わない。
             if !banned.is_empty()
                 && (banned.contains(&format!("{}:{}>{}", kind.name(), u, v))
-                    || (kind == ChainKind::Kv && banned.contains(&format!("kv:*>{}", v))))
+                    || (kind == ChainKind::Kv && banned.contains(&format!("kv:*>{}", v)))
+                    || (!banned_canon.is_empty() && {
+                        let vc = twin_canon
+                            .as_ref()
+                            .and_then(|c| c.get(v))
+                            .map(|s| s.as_str())
+                            .unwrap_or(v);
+                        banned_canon.contains(&format!("{}:{}>{}", kind.name(), u, vc))
+                            || (kind == ChainKind::Kv
+                                && banned_canon.contains(&format!("kv:*>{}", vc)))
+                    }))
             {
                 return;
             }
@@ -5622,7 +5780,7 @@ fn kv_explore(
                         entries[eid as usize].dist = nd;
                         entries[eid as usize].prev = Some((k, kind));
                         entries[eid as usize].state = state_id;
-                        heap_push(heap, nd, eid);
+                        heap_push(heap, entries, node_ids, state_ids, nd, eid);
                     }
                 }
                 None => {
@@ -5634,7 +5792,7 @@ fn kv_explore(
                         prev: Some((k, kind)),
                     });
                     key_map.insert(map_key, eid);
-                    heap_push(heap, nd, eid);
+                    heap_push(heap, entries, node_ids, state_ids, nd, eid);
                 }
             }
         };
