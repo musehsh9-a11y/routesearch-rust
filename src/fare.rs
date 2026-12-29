@@ -73,6 +73,53 @@ fn fare_key(fares: &FareSet, dist: f64) -> (f64, f64, f64) {
     fare_key_with(etc_priority(), fares, dist)
 }
 
+/// normal_pool_fix: 「候補は比較して選ぶ」原則を通常段へ広げる。
+/// 通常優先でも、モード間（Normal/Etc・b'有無）・段間
+/// （composition(false)/kv初期チェーン/composition(true)）の
+/// 最初勝ちをやめ、全候補を fare_key で比較して選ぶ。
+/// null スロットの原則: 主スロット（通常優先では通常）が null の
+/// 候補は INF 扱いで、主スロットを持つ候補を押しのけない
+/// （idx1352: 通常枠nullの Normal モード救済候補が、ETC枠の
+/// 安い Etc モード回答を最初勝ちで押しのけた型）。両候補とも
+/// 主スロット null のときだけ次スロット（ETC）で比べる。
+/// これは通常優先の範囲内の比較であり ETC優先ではない。
+fn normal_pool_fix() -> bool {
+    crate::flags::flags().normal_pool_fix
+}
+
+thread_local! {
+    /// 現在の OD が ETC専用端点（最終回答で通常枠が抑制される）
+    /// か。get_fare_checked_attempt が get_fare_inner 呼び出しの
+    /// 前後で設定・復元する。
+    static ETC_ONLY_SELECT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 候補選択キー。normal_pool_fix かつ ETC専用端点の OD では、
+/// 最終回答で抑制される通常枠で比べると ETC が高い候補を選ぶ
+/// （601/1187型: 通常枠は安いが抑制され、ETC値上げだけが残る）
+/// ため、ETC→通常→距離で比べる。通常枠が実際に提示される
+/// OD では従来どおり通常優先（fare_key）。null は INF。
+fn fare_key_select(fares: &FareSet, dist: f64) -> (f64, f64, f64) {
+    if normal_pool_fix() && ETC_ONLY_SELECT.with(|c| c.get()) {
+        fare_key_with(true, fares, dist)
+    } else {
+        fare_key(fares, dist)
+    }
+}
+
+/// 段・モード候補のトレース（RSFARE_TRACE_STAGE=1 のときのみ）。
+fn trace_stage(label: &str, fares: Option<&FareSet>, dist: Option<f64>) {
+    if std::env::var_os("RSFARE_TRACE_STAGE").is_some() {
+        match fares {
+            Some(f) => eprintln!(
+                "TRACE {label} normal={:?} etc={:?} dist={:?}",
+                f.normal, f.etc, dist
+            ),
+            None => eprintln!("TRACE {label} none"),
+        }
+    }
+}
+
 /// leg候補が現行 best より良いか。ETC優先時は辞書式キー、
 /// 通常優先（旧意味論）は通常料金のみ（同額は先勝ち）。
 /// priced 候補は通常料金が非nullであることが前提
@@ -3566,8 +3613,8 @@ fn compose_across_regions(
                 // 辞書式キー（ETC→通常→距離）、通常優先時（旧意味論）
                 // は探索モードのスロットのみ。heavy は厳密に良い
                 // 場合のみ採用し、同点は light を残す（従来順序）。
-                let heavy_better = if etc_priority() {
-                    fare_key(&h.fares, h.dist) < fare_key(&l.fares, l.dist)
+                let heavy_better = if etc_priority() || normal_pool_fix() {
+                    fare_key_select(&h.fares, h.dist) < fare_key_select(&l.fares, l.dist)
                 } else {
                     let lc = if mode == ComposeMode::Etc { l.fares.etc } else { l.fares.normal };
                     let hc = if mode == ComposeMode::Etc { h.fares.etc } else { h.fares.normal };
@@ -3627,7 +3674,7 @@ fn compose_across_regions(
         }
         None
     };
-    if !etc_priority() {
+    if !etc_priority() && !normal_pool_fix() {
         // 通常優先（旧意味論）: Normal モードを先に試し、成功したら
         // Etc モードは試さない。
         let normal = run_mode(ComposeMode::Normal, &mut leg_caches);
@@ -3635,6 +3682,26 @@ fn compose_across_regions(
             return normal;
         }
         return run_mode(ComposeMode::Etc, &mut leg_caches);
+    }
+    if normal_pool_fix() && !etc_priority() {
+        // normal_pool_fix: 両モードの候補を fare_key
+        // （通常→ETC→距離、nullはINF）で比較して選ぶ。
+        // 探索モードは候補生成の都合であり、最初に成功した
+        // モードの候補が最安とは限らない。同点は Normal 側。
+        let normal = run_mode(ComposeMode::Normal, &mut leg_caches);
+        trace_stage("compose_mode_normal", normal.as_ref().map(|c| &c.fares), normal.as_ref().map(|c| c.dist));
+        let etc = run_mode(ComposeMode::Etc, &mut leg_caches);
+        trace_stage("compose_mode_etc", etc.as_ref().map(|c| &c.fares), etc.as_ref().map(|c| c.dist));
+        return match (normal, etc) {
+            (Some(n), Some(e)) => {
+                if fare_key_select(&e.fares, e.dist) < fare_key_select(&n.fares, n.dist) {
+                    Some(e)
+                } else {
+                    Some(n)
+                }
+            }
+            (n, e) => n.or(e),
+        };
     }
     // ETC優先（2026-12-27 決定）: 両モードで探索し、選択基準
     // （ETC→通常→距離）で比較して採用する。Etc モード単独では
@@ -4706,17 +4773,30 @@ fn compose_kv_chain(
                 &pair_net_of_kv,
                 &included_nets.join("\u{1}"),
             ) {
-                if !etc_priority() {
+                trace_stage(
+                    &format!(
+                        "kv_chain allow_retry={allow_retry} mode={} b_prime={b_prime_aware}",
+                        if mode == ComposeMode::Normal { "normal" } else { "etc" }
+                    ),
+                    Some(&result.fares),
+                    Some(result.dist),
+                );
+                if !etc_priority() && !normal_pool_fix() {
                     return Some(result);
                 }
+                // normal_pool_fix: モード×b' の全候補を比較する
+                // （b' で打ち切らない）。etc_priority 時は従来どおり
+                // モード内最初の成功で打ち切る。
                 let better = match &best {
                     None => true,
-                    Some(b) => fare_key(&result.fares, result.dist) < fare_key(&b.fares, b.dist),
+                    Some(b) => fare_key_select(&result.fares, result.dist) < fare_key_select(&b.fares, b.dist),
                 };
                 if better {
                     best = Some(result);
                 }
-                break;
+                if !normal_pool_fix() {
+                    break;
+                }
             }
         }
     }
@@ -4852,7 +4932,7 @@ fn kv_chain_run(
             let cand = result.unwrap();
             let better = match &best_rescue {
                 None => true,
-                Some(b) => fare_key(&cand.fares, cand.dist) < fare_key(&b.fares, b.dist),
+                Some(b) => fare_key_select(&cand.fares, cand.dist) < fare_key_select(&b.fares, b.dist),
             };
             if better {
                 best_rescue = Some(cand);
@@ -6503,6 +6583,44 @@ fn get_fare_inner(
         }
     };
 
+    // normal_pool_fix: 通常段の候補（composition(false) /
+    // kv初期チェーン / composition(true)）を最初勝ちでなく
+    // fare_key で比較して選ぶ。救済は従来どおり全段無回答時のみ
+    // （既存回答を救済で置換しない構造は維持）。
+    let pick_normal_stages = |try_composition: &dyn Fn(bool) -> Option<FareBody>,
+                              try_kv_chain: &dyn Fn(bool) -> Option<FareBody>|
+     -> Option<FareBody> {
+        if !normal_pool_fix() {
+            if let Some(body) = try_composition(false) {
+                trace_stage("stage_comp_false", Some(&body.fares), body.distance_km);
+                return Some(body);
+            }
+            return pick_kv_or_comp(try_kv_chain(false), try_composition(true));
+        }
+        let cands = [
+            ("stage_comp_false", try_composition(false)),
+            ("stage_kv_false", try_kv_chain(false)),
+            ("stage_comp_true", try_composition(true)),
+        ];
+        let mut best: Option<FareBody> = None;
+        for (label, cand) in cands {
+            trace_stage(label, cand.as_ref().map(|b| &b.fares), cand.as_ref().and_then(|b| b.distance_km));
+            if let Some(cand) = cand {
+                let better = match &best {
+                    None => true,
+                    Some(b) => {
+                        fare_key_select(&cand.fares, cand.distance_km.unwrap_or(f64::INFINITY))
+                            < fare_key_select(&b.fares, b.distance_km.unwrap_or(f64::INFINITY))
+                    }
+                };
+                if better {
+                    best = Some(cand);
+                }
+            }
+        }
+        best
+    };
+
     // 3. グラフ計算 → 2.6 → 2.7 → 2.8
     if graph.is_some() {
         let _t = std::time::Instant::now();
@@ -6548,10 +6666,7 @@ fn get_fare_inner(
                 });
             }
         }
-        if let Some(body) = try_composition(false) {
-            return FareResult::Ok(body);
-        }
-        if let Some(body) = pick_kv_or_comp(try_kv_chain(false), try_composition(true)) {
+        if let Some(body) = pick_normal_stages(&try_composition, &try_kv_chain) {
             return FareResult::Ok(body);
         }
         // 救済（banned再試行）は通常探索が全て無回答のときだけ。
@@ -6562,10 +6677,7 @@ fn get_fare_inner(
         }
         return FareResult::Err("no_route_in_graph".to_string());
     }
-    if let Some(body) = try_composition(false) {
-        return FareResult::Ok(body);
-    }
-    if let Some(body) = pick_kv_or_comp(try_kv_chain(false), try_composition(true)) {
+    if let Some(body) = pick_normal_stages(&try_composition, &try_kv_chain) {
         return FareResult::Ok(body);
     }
     if crate::flags::flags().final_rescue {
@@ -7361,6 +7473,7 @@ fn get_fare_checked_attempt(
             (to_meta.and_then(|m| m.exit_etc_dir), peer_sign),
             (Some(dir), Some(sign)) if sign as f64 == dir
         );
+    let prev_etc_only_select = ETC_ONLY_SELECT.with(|c| c.replace(etc_only_hint));
     let result = get_fare_inner(
         store,
         graph,
@@ -7371,6 +7484,7 @@ fn get_fare_checked_attempt(
         etc_only_hint,
         rescue_only,
     );
+    ETC_ONLY_SELECT.with(|c| c.set(prev_etc_only_select));
     let mut body = match result {
         FareResult::Ok(b) => b,
         FareResult::Err(reason) => {
@@ -7545,6 +7659,10 @@ mod tests {
         assert!(fare_key_with(true, &cheap_etc, 10.0) < fare_key_with(true, &cheap_normal, 10.0));
         // null は最悪
         assert!(fare_key_with(false, &fs(None, Some(1.0)), 0.0) > fare_key_with(false, &fs(Some(99999.0), None), 0.0));
+        // normal_pool_fix の null 原則: 主スロット null は INF で
+        // 主スロット持ちを押しのけない（上）。両方 null のときだけ
+        // 次スロット（ETC）で比べる（idx1352型）。
+        assert!(fare_key_with(false, &fs(None, Some(100.0)), 0.0) < fare_key_with(false, &fs(None, Some(200.0)), 0.0));
         // leg候補: 通常のみで比べ、同額ならETCが安くても置換しない
         assert!(leg_candidate_better(&cheap_normal, 10.0, &cheap_etc, 10.0));
         assert!(!leg_candidate_better(&fs(Some(1000.0), Some(700.0)), 5.0, &cheap_etc, 10.0));

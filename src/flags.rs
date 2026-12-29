@@ -47,7 +47,13 @@
 //     （E条件）。OFF: 経路全体を走査する従来判定（D条件）。
 //     all=on/off の対象外（ablation意味論を変えない）。
 //   candidate_pool_fix 既定 OFF
-//     候補生成側対処（測定用）。all= の対象外。
+//     候補生成側対処（測定用）。救済段の再試行候補を集めて
+//     fare_key最安を選ぶ。all= の対象外。
+//   normal_pool_fix 既定 OFF
+//     「候補は比較して選ぶ」原則を通常段へ広げる対処（測定用）。
+//     compose/kv_chain のモード間・段間の最初勝ちをやめ、
+//     fare_key（通常→ETC→距離、nullはINF）で比較して選ぶ。
+//     all= の対象外。
 //   lawler          既定 ON
 //     Yen法の Lawler 改良（6844d73、spur開始位置の繰上げ）。
 //     OFF: 古典的 Yen（毎回 spur を先頭から）。
@@ -71,6 +77,7 @@ pub struct Flags {
     pub lawler: bool,
     pub weakscan_contiguous: bool,
     pub candidate_pool_fix: bool,
+    pub normal_pool_fix: bool,
 }
 
 impl Default for Flags {
@@ -88,12 +95,13 @@ impl Default for Flags {
             weakscan_contiguous: true,
             // 候補生成側対処（測定用、既定OFF）。
             candidate_pool_fix: false,
+            normal_pool_fix: false,
         }
     }
 }
 
 /// (名前, 環境変数名) の一覧。summary の並びもこの順。
-pub const FLAG_NAMES: [(&str, &str); 9] = [
+pub const FLAG_NAMES: [(&str, &str); 10] = [
     ("etc_priority", "RSFARE_FLAG_ETC_PRIORITY"),
     ("dir_verdict", "RSFARE_FLAG_DIR_VERDICT"),
     ("structural_guard", "RSFARE_FLAG_STRUCTURAL_GUARD"),
@@ -103,6 +111,7 @@ pub const FLAG_NAMES: [(&str, &str); 9] = [
     ("lawler", "RSFARE_FLAG_LAWLER"),
     ("weakscan_contiguous", "RSFARE_FLAG_WEAKSCAN_CONTIGUOUS"),
     ("candidate_pool_fix", "RSFARE_FLAG_CANDIDATE_POOL_FIX"),
+    ("normal_pool_fix", "RSFARE_FLAG_NORMAL_POOL_FIX"),
 ];
 
 impl Flags {
@@ -117,6 +126,7 @@ impl Flags {
             "lawler" => self.lawler = value,
             "weakscan_contiguous" => self.weakscan_contiguous = value,
             "candidate_pool_fix" => self.candidate_pool_fix = value,
+            "normal_pool_fix" => self.normal_pool_fix = value,
             "all" => {
                 self.etc_priority = value;
                 self.dir_verdict = value;
@@ -142,6 +152,7 @@ impl Flags {
             "lawler" => self.lawler,
             "weakscan_contiguous" => self.weakscan_contiguous,
             "candidate_pool_fix" => self.candidate_pool_fix,
+            "normal_pool_fix" => self.normal_pool_fix,
             _ => unreachable!("FLAG_NAMES 以外: {name}"),
         }
     }
@@ -230,6 +241,7 @@ mod tests {
         assert!(f.lawler);
         assert!(f.weakscan_contiguous);
         assert!(!f.candidate_pool_fix);
+        assert!(!f.normal_pool_fix);
     }
 
     #[test]
@@ -242,7 +254,7 @@ mod tests {
         assert!(!f.lawler);
         assert_eq!(
             f.summary(),
-            "etc_priority=0,dir_verdict=1,structural_guard=0,route_positions=0,final_rescue=0,physical_check=0,lawler=0,weakscan_contiguous=1,candidate_pool_fix=0"
+            "etc_priority=0,dir_verdict=1,structural_guard=0,route_positions=0,final_rescue=0,physical_check=0,lawler=0,weakscan_contiguous=1,candidate_pool_fix=0,normal_pool_fix=0"
         );
     }
 
