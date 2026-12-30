@@ -3965,6 +3965,115 @@ struct LegCaches {
     graph: HashMap<String, SharedLeg, crate::types::FxBuildHasher>,
 }
 
+
+/// P5発火判定のポータル近接ネット: 直線50km以内のポータル端点が
+/// 属するペアネット集合（設計C-1、sim sample3 と同一定義）。
+fn portal_near_nets(store: &Store, id: &str) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    let fixed = match store.meta.fixed.as_ref() {
+        Some(f) => f,
+        None => return out,
+    };
+    if let Some(portals) = &fixed.portals {
+        for p in portals {
+            for (x, y) in [(&p.a, &p.b), (&p.b, &p.a)] {
+                if straight_dist_km(store, id, x) <= 50.0 {
+                    for node in [x, y] {
+                        if let Some(nets) = store.route_info.pair_nets_by_node.get(node.as_str()) {
+                            for n in nets {
+                                out.insert(n.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+
+/// P5採用の端点方向: 全体path判定がUnknownでも、最初/最後の
+/// 非ポータルlegの進入・退出符号が端点方向と一致すれば確定OK。
+/// 符号が無い・一致しない場合はUnknown/Violationとして不採用側。
+fn comp_entry_ok(store: &Store, graph: Option<&Graph>, from: &str, to: &str, comp: &CompResult, vc: VehicleClass) -> bool {
+    match entry_verdict(store, graph, from, &comp.path, Some(to), Some(vc)) {
+        DirVerdict::Ok => true,
+        DirVerdict::Violation => false,
+        DirVerdict::Unknown => {
+            let dir = match node_meta(store, from).and_then(|m| m.entry_dir) {
+                Some(d) => d,
+                None => return true,
+            };
+            if let Some(sign) = comp
+                .legs
+                .iter()
+                .find(|l| !l.portal)
+                .and_then(|l| l.entry_sign)
+            {
+                return sign as f64 == dir;
+            }
+            // ペアleg（経路が両端のみ）はグラフ最短路で展開して
+            // 入口符号を確定する。restricted pair・ns除外済みの
+            // グラフなので、千葉東→木更津金田は東回りで展開される。
+            match (graph, comp.legs.iter().find(|l| !l.portal)) {
+                (Some(g), Some(leg)) => match g.shortest_path(from, &leg.to) {
+                    Some((_, path)) => {
+                        entry_verdict(store, graph, from, &path, Some(to), Some(vc))
+                            == DirVerdict::Ok
+                    }
+                    None => false,
+                },
+                _ => false,
+            }
+        }
+    }
+}
+
+fn comp_exit_ok(store: &Store, graph: Option<&Graph>, from: &str, to: &str, comp: &CompResult, vc: VehicleClass) -> bool {
+    match exit_verdict(store, graph, to, &comp.path, Some(from), Some(vc)) {
+        DirVerdict::Ok => true,
+        DirVerdict::Violation => false,
+        DirVerdict::Unknown => {
+            let dir = match node_meta(store, to).and_then(|m| m.exit_dir) {
+                Some(d) => d,
+                None => return true,
+            };
+            if let Some(sign) = comp
+                .legs
+                .iter()
+                .rev()
+                .find(|l| !l.portal)
+                .and_then(|l| l.exit_sign)
+            {
+                return sign as f64 == dir;
+            }
+            match (graph, comp.legs.iter().rev().find(|l| !l.portal)) {
+                (Some(g), Some(leg)) => match g.shortest_path(&leg.from, to) {
+                    Some((_, path)) => {
+                        exit_verdict(store, graph, to, &path, Some(from), Some(vc))
+                            == DirVerdict::Ok
+                    }
+                    None => false,
+                },
+                _ => false,
+            }
+        }
+    }
+}
+
+fn detour_compare_trigger(store: &Store, from: &str, to: &str, dist: f64) -> bool {
+    let straight = straight_dist_km(store, from, to);
+    if straight <= 0.0 || dist / straight <= 2.5 || dist - straight <= 60.0 {
+        return false;
+    }
+    let a = portal_near_nets(store, from);
+    if a.is_empty() {
+        return false;
+    }
+    portal_near_nets(store, to).iter().any(|n| a.contains(n))
+}
+
 fn compose_across_regions(
     store: &Store,
     graph: Option<&Graph>,
@@ -3973,6 +4082,21 @@ fn compose_across_regions(
     vc: VehicleClass,
     allow_multi: bool,
     fallback: bool,
+) -> Option<CompResult> {
+    compose_across_regions_cmp(store, graph, from, to, vc, allow_multi, fallback, None)
+}
+
+/// compare_dist: P5大回り合成比較。Some(グラフ解距離) のとき同一
+/// グラフ成分でも合成を評価し、mate絞り込みを楕円方式に替える。
+fn compose_across_regions_cmp(
+    store: &Store,
+    graph: Option<&Graph>,
+    from: &str,
+    to: &str,
+    vc: VehicleClass,
+    allow_multi: bool,
+    fallback: bool,
+    compare_dist: Option<f64>,
 ) -> Option<CompResult> {
     let terminal_nets = &store.statics.terminal_nets;
     // leg キャッシュは両モード・全段（light/heavy/multi/再試行）で共有する。
@@ -3995,6 +4119,7 @@ fn compose_across_regions(
             false,
             fallback,
             leg_caches,
+            compare_dist,
         );
         let light_uses_terminal_net = match &light {
             Some(l) => l
@@ -4019,7 +4144,7 @@ fn compose_across_regions(
             }
         };
         let mut heavy =
-            compose_run(store, graph, from, to, vc, mode, true, &mut heavy_budget, false, fallback, leg_caches);
+            compose_run(store, graph, from, to, vc, mode, true, &mut heavy_budget, false, fallback, leg_caches, compare_dist);
         if light.is_none()
             && heavy.is_none()
             && (heavy_budget.pops > heavy_budget.max_pops
@@ -4042,6 +4167,7 @@ fn compose_across_regions(
                 false,
                 fallback,
                 leg_caches,
+                compare_dist,
             );
         }
         // 物理検査: 違反候補は採用せず、もう一方/後段に回す。
@@ -4082,7 +4208,7 @@ fn compose_across_regions(
             max_pops: 128,
         };
         let multi =
-            compose_run(store, graph, from, to, vc, mode, true, &mut multi_budget, true, fallback, leg_caches)
+            compose_run(store, graph, from, to, vc, mode, true, &mut multi_budget, true, fallback, leg_caches, compare_dist)
                 .filter(|c| physical_ok(graph, &c.path));
         if multi.is_some() {
             return multi;
@@ -4111,6 +4237,7 @@ fn compose_across_regions(
                 true,
                 fallback,
                 leg_caches,
+                compare_dist,
             )
             .filter(|c| physical_ok(graph, &c.path));
         }
@@ -4195,6 +4322,7 @@ fn compose_run(
     multi_state: bool,
     fallback: bool,
     leg_caches: &mut LegCaches,
+    compare_dist: Option<f64>,
 ) -> Option<CompResult> {
     let fixed = store.meta.fixed.as_ref()?;
     if fixed.portals.as_ref().map(|p| p.is_empty()).unwrap_or(true) && fixed.gateways.is_none() {
@@ -4243,7 +4371,7 @@ fn compose_run(
     }
     let region_from = region_of.get(from)?.clone();
     let region_to = region_of.get(to)?.clone();
-    if region_from == region_to && region_from.starts_with("G:") {
+    if compare_dist.is_none() && region_from == region_to && region_from.starts_with("G:") {
         return None;
     }
     if region_from == region_to && region_from.starts_with("P:") {
@@ -4648,6 +4776,32 @@ fn compose_run(
                     mate_list.push(v.clone());
                 }
             }
+        }
+        // P5比較モード: region_dist方式は同一Gで全滅するため、
+        // 楕円絞り込み（直線(from,v)+直線(v,to) <= グラフ解×0.98、
+        // 小さい順に上限32件）に替える。
+        if let Some(gdist) = compare_dist {
+            if allow_graph_legs {
+                let mut scored: Vec<(f64, String)> = mate_list
+                    .into_iter()
+                    .filter_map(|v| {
+                        if v == to {
+                            return Some((0.0, v));
+                        }
+                        let e = straight_dist_km(store, from, &v)
+                            + straight_dist_km(store, &v, to);
+                        if e <= gdist * 0.98 {
+                            Some((e, v))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                scored.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                scored.truncate(32);
+                return scored.into_iter().map(|(_, v)| v).collect();
+            }
+            return mate_list;
         }
         // mate 剪定: region_dist の厳密減少のみ許すと、正当候補
             // （同距離リージョンへの横移動）が消える（C4件）。
@@ -7938,6 +8092,51 @@ fn get_fare_inner(
             // structural_violation は leg 候補段階で同一 fallback で
             // 検査済み（直接 OD leg の全返却経路）のため再検査しない。
             if let Some(normal) = leg.fares.normal.filter(|_| physical_ok(graph, &leg.path)) {
+                // P5大回り合成比較（detour_compare）: グラフ解が大回り
+                // 発火条件を満たすとき同一成分ポータル合成を評価し、
+                // 通常料金・距離とも厳密に小さく、端点方向が確定OK
+                // （違反でも判定不能でもない）場合のみ採用する。
+                if crate::flags::flags().detour_compare
+                    && detour_compare_trigger(store, from, to, leg.dist)
+                {
+                    if let Some(comp) = compose_across_regions_cmp(
+                        store,
+                        graph,
+                        from,
+                        to,
+                        vc,
+                        true,
+                        fallback,
+                        Some(leg.dist),
+                    ) {
+                        let adopt = comp.fares.normal.map(|n| n < normal).unwrap_or(false)
+                            && comp.dist < leg.dist
+                            && physical_ok(graph, &comp.path)
+                            && comp_entry_ok(store, graph, from, to, &comp, vc)
+                            && comp_exit_ok(store, graph, from, to, &comp, vc);
+                        if std::env::var_os("RSFARE_DEBUG_DETOUR").is_some() {
+                            eprintln!(
+                                "detour_compare {from}->{to} comp dist={} normal={:?} etc={:?} entry={:?} exit={:?} phys={} path={:?}",
+                                comp.dist,
+                                comp.fares.normal,
+                                comp.fares.etc,
+                                entry_verdict(store, graph, from, &comp.path, Some(to), Some(vc)),
+                                exit_verdict(store, graph, to, &comp.path, Some(from), Some(vc)),
+                                physical_ok(graph, &comp.path),
+                                comp.path
+                            );
+                            for l in &comp.legs { eprintln!("  leg {}->{} portal={} entry_sign={:?} exit_sign={:?} path={:?}", l.from, l.to, l.portal, l.entry_sign, l.exit_sign, l.leg.path); }
+                        }
+                        if adopt {
+                            trace_stage(
+                                "stage_detour_compare",
+                                Some(&comp.fares),
+                                Some(comp.dist),
+                            );
+                            return FareResult::Ok(comp_to_body(store, graph, comp, vc));
+                        }
+                    }
+                }
                 return FareResult::Ok(FareBody {
                     source: "computed",
                     distance_km: Some(leg.dist),

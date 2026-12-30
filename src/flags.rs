@@ -84,6 +84,11 @@
 //     kv_explore heap同点を (dist, ノード, 状態) の決定的順序で
 //     処理する。通常段・初期チェーンには掛けない。
 //     all= の対象外。
+//   detour_compare  既定 OFF
+//     P5大回り合成比較（千葉東型）。グラフ解が比>2.5かつ
+//     超過>60kmかつ両端ポータル近接50kmで同一ネットのとき、
+//     同一グラフ成分のポータル合成を評価し、通常料金・距離とも
+//     厳密に小さく端点方向が確定OKの場合のみ採用。all= 対象外。
 //   lawler          既定 ON
 //     Yen法の Lawler 改良（6844d73、spur開始位置の繰上げ）。
 //     OFF: 古典的 Yen（毎回 spur を先頭から）。
@@ -115,6 +120,7 @@ pub struct Flags {
     pub rule_a_twin: bool,
     pub twin_ban: bool,
     pub tie_rescue: bool,
+    pub detour_compare: bool,
 }
 
 impl Default for Flags {
@@ -142,12 +148,14 @@ impl Default for Flags {
             rule_a_twin: false,
             twin_ban: false,
             tie_rescue: false,
+            // P5大回り合成比較（測定用、既定OFF）。
+            detour_compare: false,
         }
     }
 }
 
 /// (名前, 環境変数名) の一覧。summary の並びもこの順。
-pub const FLAG_NAMES: [(&str, &str); 17] = [
+pub const FLAG_NAMES: [(&str, &str); 18] = [
     ("etc_priority", "RSFARE_FLAG_ETC_PRIORITY"),
     ("dir_verdict", "RSFARE_FLAG_DIR_VERDICT"),
     ("structural_guard", "RSFARE_FLAG_STRUCTURAL_GUARD"),
@@ -165,6 +173,7 @@ pub const FLAG_NAMES: [(&str, &str); 17] = [
     ("rule_a_twin", "RSFARE_FLAG_RULE_A_TWIN"),
     ("twin_ban", "RSFARE_FLAG_TWIN_BAN"),
     ("tie_rescue", "RSFARE_FLAG_TIE_RESCUE"),
+    ("detour_compare", "RSFARE_FLAG_DETOUR_COMPARE"),
 ];
 
 impl Flags {
@@ -187,6 +196,7 @@ impl Flags {
             "rule_a_twin" => self.rule_a_twin = value,
             "twin_ban" => self.twin_ban = value,
             "tie_rescue" => self.tie_rescue = value,
+            "detour_compare" => self.detour_compare = value,
             "all" => {
                 self.etc_priority = value;
                 self.dir_verdict = value;
@@ -220,6 +230,7 @@ impl Flags {
             "rule_a_twin" => self.rule_a_twin,
             "twin_ban" => self.twin_ban,
             "tie_rescue" => self.tie_rescue,
+            "detour_compare" => self.detour_compare,
             _ => unreachable!("FLAG_NAMES 以外: {name}"),
         }
     }
@@ -316,6 +327,7 @@ mod tests {
         assert!(!f.rule_a_twin);
         assert!(!f.twin_ban);
         assert!(!f.tie_rescue);
+        assert!(!f.detour_compare);
     }
 
     #[test]
@@ -328,7 +340,7 @@ mod tests {
         assert!(!f.lawler);
         assert_eq!(
             f.summary(),
-            "etc_priority=0,dir_verdict=1,structural_guard=0,route_positions=0,final_rescue=0,physical_check=0,lawler=0,weakscan_contiguous=1,candidate_pool_fix=0,normal_pool_fix=0,slot_null_avoid=0,rescue_compare=0,detour_guard_revived=0,portal_violation_fix=0,rule_a_twin=0,twin_ban=0,tie_rescue=0"
+            "etc_priority=0,dir_verdict=1,structural_guard=0,route_positions=0,final_rescue=0,physical_check=0,lawler=0,weakscan_contiguous=1,candidate_pool_fix=0,normal_pool_fix=0,slot_null_avoid=0,rescue_compare=0,detour_guard_revived=0,portal_violation_fix=0,rule_a_twin=0,twin_ban=0,tie_rescue=0,detour_compare=0"
         );
     }
 

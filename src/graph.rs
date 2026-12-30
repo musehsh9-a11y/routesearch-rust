@@ -1275,9 +1275,9 @@ impl Graph {
             // candidatePathsInner と同一意味論）。候補が足りている
             // ペアでは発動せず回答は不変。戻り値は従来の最終候補集合の
             // 上位集合になるよう構成する。
-            // 先行投入候補（深川+岩国上限のみ）: P3和集合生成は無効。
-            // 鶴岡JCT制限反映後にP4bと一緒に入れる。採用ゲート自体は残す。
-            if false && paths.len() < k {
+            // P4b（千葉東本線辺+restricted pair）とセットで有効化。
+            // detour_compare フラグ下でのみ発動し、既存挙動は不変。
+            if crate::flags::flags().detour_compare && paths.len() < k {
                 let involved: Vec<&(String, String)> = self
                     .restricted_pairs
                     .iter()
