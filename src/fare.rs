@@ -143,6 +143,13 @@ fn trace_stage(label: &str, fares: Option<&FareSet>, dist: Option<f64>) {
     }
 }
 
+/// leg候補棄却の診断（RSFARE_DEBUG_LEG=from>to のときのみ）。
+fn debug_leg(a: &str, b: &str) -> bool {
+    std::env::var("RSFARE_DEBUG_LEG")
+        .map(|v| v == format!("{a}>{b}"))
+        .unwrap_or(false)
+}
+
 /// leg候補が現行 best より良いか。ETC優先時は辞書式キー、
 /// 通常優先（旧意味論）は通常料金のみ（同額は先勝ち）。
 /// priced 候補は通常料金が非nullであることが前提
@@ -1841,6 +1848,85 @@ fn portal_projection_pos(
 }
 
 
+/// 終端ポータル跳躍の符号（terminal_portal_strict）。
+/// 方向制限のある端点で最初/最後の hop がポータル双子または
+/// 別路線への跳躍（グラフ辺で結ばれた同路線隣接でない）場合、
+/// 跳躍先（双子ならその先）の端点路線上の射影位置から進行符号を
+/// 返す。跳躍でなければ None、跳躍だが符号が決まらなければ
+/// Some(None)。東京IC型（首都高3号 STN-032 から東京ICへ直接
+/// 終端する物理不可能な跳躍）は射影が終端の外側に落ち符号が
+/// 禁止側になる。
+fn terminal_jump_sign(
+    store: &Store,
+    graph: Option<&Graph>,
+    endpoint: &str,
+    path: &[String],
+    entry: bool,
+) -> Option<Option<i64>> {
+    if !crate::flags::flags().terminal_portal_strict || path.len() < 2 {
+        return None;
+    }
+    let em = node_meta(store, endpoint)?;
+    let eord = em.ord?;
+    if em.route.is_empty() {
+        return None;
+    }
+    let neighbor = if entry { &path[1] } else { &path[path.len() - 2] };
+    if neighbor == endpoint {
+        return None;
+    }
+    let nm = node_meta(store, neighbor)?;
+    let group = em.ord_group.as_deref().unwrap_or("");
+    let twin = store
+        .statics
+        .portal_adj
+        .get(endpoint)
+        .map(|peers| peers.iter().any(|p| p == neighbor))
+        .unwrap_or(false);
+    // 範囲限定（2026-12-31 実測）: 別路線への pair leg 跳躍一般に
+    // 広げると正当候補を大量に落とした（全国eligible無回答化130件・
+    // 標本6件・729型距離膨張）。終端ポータル跳躍＝路線終端
+    // （ord最小/最大）の端点とポータル双子の間の hop に限る。
+    if !twin {
+        return None;
+    }
+    let _ = nm;
+    let nodes = route_nodes(store, &em.route, group);
+    let is_terminal = nodes
+        .first()
+        .map(|(_, o)| (o - eord).abs() < 0.05)
+        .unwrap_or(false)
+        || nodes
+            .last()
+            .map(|(_, o)| (o - eord).abs() < 0.05)
+            .unwrap_or(false);
+    if !is_terminal {
+        return None;
+    }
+    let effective: &String = if twin && path.len() >= 3 {
+        if entry { &path[2] } else { &path[path.len() - 3] }
+    } else if twin {
+        return Some(None);
+    } else {
+        neighbor
+    };
+    if effective == endpoint {
+        return Some(None);
+    }
+    let pos = match route_position(store, graph, effective, &em.route, group, endpoint) {
+        Some((pos, _)) => pos,
+        None => match portal_projection_pos(store, effective, &em.route, group) {
+            Some(pos) => pos,
+            None => return Some(None),
+        },
+    };
+    let diff = if entry { pos - eord } else { eord - pos };
+    if diff.abs() < 0.05 {
+        return Some(None);
+    }
+    Some(Some(sign_i64(diff)))
+}
+
 fn entry_verdict(
     store: &Store,
     graph: Option<&Graph>,
@@ -1916,6 +2002,14 @@ fn entry_verdict(
             DirVerdict::Violation
         };
     }
+    // terminal_portal_strict: 終端ポータル跳躍は確定OKでなければ
+    // Unknown 素通りにしない。
+    if let Some(jump_sign) = terminal_jump_sign(store, graph, from_id, path, true) {
+        return match jump_sign {
+            Some(sign) if sign as f64 == dir => DirVerdict::Ok,
+            _ => DirVerdict::Violation,
+        };
+    }
     DirVerdict::Unknown
 }
 
@@ -1988,6 +2082,12 @@ fn exit_verdict(
             DirVerdict::Ok
         } else {
             DirVerdict::Violation
+        };
+    }
+    if let Some(jump_sign) = terminal_jump_sign(store, graph, to_id, path, false) {
+        return match jump_sign {
+            Some(sign) if sign as f64 == dir => DirVerdict::Ok,
+            _ => DirVerdict::Violation,
         };
     }
     DirVerdict::Unknown
@@ -2820,6 +2920,23 @@ fn substitution_alt_cond4(
     result
 }
 
+thread_local! {
+    /// no_answer_rescue 中だけ構造規則B（置換型）を迂回する。
+    /// 山田IC型: 本線辺追加で西側正当経路が候補化したが、規則B
+    /// 条件2（方向無視最短接近が禁止側=東金経由）が全候補を
+    /// 落とし無回答化した。救済は無回答時のみで、方向・物理・
+    /// restricted pair 検査は迂回しない。
+    static SUBST_BYPASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn subst_bypass() -> bool {
+    SUBST_BYPASS.with(|c| c.get())
+}
+
+fn set_subst_bypass(v: bool) {
+    SUBST_BYPASS.with(|c| c.set(v));
+}
+
 /// 構造規則B（置換型）: 半IC端点について次の全てが揃う候補を
 /// 除外する（小牧→尾西型。公式は一宮西へ置換し尾西では答えない）。
 /// 1. 新経路の接近（entry）／退出（exit）符号は許可方向に合う。
@@ -2840,6 +2957,9 @@ fn substitution_violation(
     to_id: &str,
     path: &[String],
 ) -> Option<(usize, &'static str)> {
+    if subst_bypass() {
+        return None;
+    }
     // (endpoint, other, entry側か, 経路位置)
     let sides = [
         (from_id, to_id, true, 0usize),
@@ -3172,7 +3292,8 @@ fn leg_fare(
         | (direct as u64) << 15
         | (endpoint_dir.etc_only as u64) << 16;
     let h = hash_str_parts(&[a, b], gid.unwrap_or(u64::MAX) ^ flags.wrapping_mul(0x9e3779b97f4a7c15));
-    if let Some(hit) = LEG_CACHE.with(|c| {
+    if !subst_bypass() {
+        if let Some(hit) = LEG_CACHE.with(|c| {
         c.borrow().get(&h).and_then(|(k, v)| {
             if k.0 == gid
                 && k.1 == a
@@ -3191,8 +3312,9 @@ fn leg_fare(
                 None
             }
         })
-    }) {
-        return hit;
+        }) {
+            return hit;
+        }
     }
     let key = (
         gid,
@@ -3222,6 +3344,9 @@ fn leg_fare(
         fill_leg_signs(store, graph, leg, a, b);
     }
     let result = result.map(std::rc::Rc::new);
+    if subst_bypass() {
+        return result;
+    }
     LEG_CACHE.with(|c| {
         let mut cache = c.borrow_mut();
         if cache.len() >= 300_000 {
@@ -3583,6 +3708,9 @@ fn leg_fare_uncached(
         for cand in cands {
             // 物理検査: 再訪・即時Uターン・ns区間を含む候補は除外する。
             if !physical_ok(Some(graph), &cand.1) {
+                if debug_leg(a, b) {
+                    eprintln!("LEGDBG {a}->{b} reject physical dist={} path={:?}", cand.0, cand.1);
+                }
                 continue;
             }
             // FIX69: 端点方向に反する候補は除外し、次の候補を試す。
@@ -3591,6 +3719,14 @@ fn leg_fare_uncached(
             if !dir_ok_path(&cand.1)
                 || (path_uses_route7(&cand.1) && !gate_dir_ok_path(&cand.1))
             {
+                if debug_leg(a, b) {
+                    eprintln!(
+                        "LEGDBG {a}->{b} reject dir entry={:?} exit={:?} dist={} path={:?}",
+                        endpoint_dir.entry_peer.map(|peer| entry_verdict(store, Some(graph), a, &cand.1, Some(peer), Some(vc))),
+                        endpoint_dir.exit_peer.map(|peer| exit_verdict(store, Some(graph), b, &cand.1, Some(peer), Some(vc))),
+                        cand.0, cand.1
+                    );
+                }
                 *saw_dir_invalid = true;
                 continue;
             }
@@ -3601,6 +3737,9 @@ fn leg_fare_uncached(
             if is_direct_od_leg(endpoint_dir, a, b)
                 && structural_violation(store, Some(graph), a, b, &cand.1, fallback).is_some()
             {
+                if debug_leg(a, b) {
+                    eprintln!("LEGDBG {a}->{b} reject structural {:?} dist={} path={:?}", structural_violation(store, Some(graph), a, b, &cand.1, fallback), cand.0, cand.1);
+                }
                 *saw_dir_invalid = true;
                 continue;
             }
@@ -3609,7 +3748,13 @@ fn leg_fare_uncached(
             let f = composed_route_fare(store, graph, &cand.1, &steps, vc);
             stats::add(7, _t.elapsed().as_nanos());
             if f.normal.is_none() {
+                if debug_leg(a, b) {
+                    eprintln!("LEGDBG {a}->{b} reject normal-none fares={:?} dist={} path={:?}", f, cand.0, cand.1);
+                }
                 continue;
+            }
+            if debug_leg(a, b) {
+                eprintln!("LEGDBG {a}->{b} priced fares={:?} dist={} p3={} path={:?}", f, cand.0, cand.2, cand.1);
             }
             // gate_dir_ok は P3採用ゲートの方向条件。dir_verdict ON
             // 時は dir_ok_path 通過済みで常に true、OFF・
@@ -3781,6 +3926,126 @@ fn leg_fare_uncached(
                 extra.push((graph.path_distance(&c.1), c.1, true));
                 if extra.len() >= 16 {
                     break;
+                }
+            }
+            if !extra.is_empty() {
+                price_candidates(&extra, &mut priced, &mut best, &mut saw_dir_invalid);
+            }
+        }
+    }
+    // leg_union（2026-12-31 山田24・値上げ561是正）: 京葉+千葉東金
+    // クラスタに触れる leg で候補生成を和集合する。本線辺追加で
+    // leg最短経路表現が北回りに切り替わり、南回りの安い候補が
+    // Yen 枠（距離5・代理10）から落ちた候補枯渇への対処。
+    // 生成は (1) 枠拡大（距離20・代理30） (2) 現行最良経路の
+    // クラスタ辺を1本ずつ禁止した再生成（南/北の両保持）。
+    // 追加候補は p3_added として既存採用ゲート（第一基準が厳密に
+    // 安く他スロット不上昇・方向適合）を通し、価格付け段階で
+    // restricted pair・方向・物理検査を候補ごとに効かせる。
+    // 無条件和集合だと千葉東898是正（大宮Uターン型）が戻るため、
+    // ゲートと検査は外さない。範囲はクラスタ発着（上限473,638件）
+    // に限る測定用フラグ。
+    if crate::flags::flags().leg_union && fare_candidates && best.is_some() {
+        let cluster_route = |id: &str| -> bool {
+            node_meta(store, id)
+                .map(|m| m.route == "CHIBA_TOGANE" || m.route == "KEIYO")
+                .unwrap_or(false)
+        };
+        let touches_cluster = cluster_route(a)
+            || cluster_route(b)
+            || candidates
+                .iter()
+                .any(|c| c.1.iter().any(|id| cluster_route(id)));
+        if touches_cluster {
+            let registered_weights =
+                if store.graph.as_ref().map(|g| g.graph_id()) == Some(graph.graph_id()) {
+                    None
+                } else {
+                    registered_proxy_weights(graph)
+                };
+            let weights: Option<&[f64]> = match &registered_weights {
+                Some(w) => Some(&w[vc.idx()]),
+                None => store
+                    .proxy_weights
+                    .as_ref()
+                    .map(|w| w[vc.idx()].as_slice()),
+            };
+            let weight_key = format!("proxy:{}", vc.name());
+            let mut seen: HashSet<String> =
+                candidates.iter().map(|c| c.1.join("\0")).collect();
+            for p in &priced {
+                seen.insert(p.1.1.join("\0"));
+            }
+            let mut extra: Vec<CandidatePath> = Vec::new();
+            let mut push_extra = |cands: Vec<CandidatePath>,
+                                  extra: &mut Vec<CandidatePath>,
+                                  seen: &mut HashSet<String>| {
+                for c in cands {
+                    if extra.len() >= 40 {
+                        break;
+                    }
+                    if !seen.insert(c.1.join("\0")) {
+                        continue;
+                    }
+                    extra.push((graph.path_distance(&c.1), c.1, true));
+                }
+            };
+            push_extra(
+                graph.candidate_paths(a, b, 15, 2.0, None, None),
+                &mut extra,
+                &mut seen,
+            );
+            push_extra(
+                graph.candidate_paths(a, b, 20, 1.5, weights, Some(&weight_key)),
+                &mut extra,
+                &mut seen,
+            );
+            // 現行最良経路のクラスタ辺を1本ずつ禁止して再生成する。
+            if let Some((_, best_cand)) = &best {
+                let mut banned_keys: Vec<String> = Vec::new();
+                for w in best_cand.1.windows(2) {
+                    if !(cluster_route(&w[0]) || cluster_route(&w[1])) {
+                        continue;
+                    }
+                    let key = if w[0] < w[1] {
+                        format!("{}\0{}", w[0], w[1])
+                    } else {
+                        format!("{}\0{}", w[1], w[0])
+                    };
+                    if !banned_keys.contains(&key) {
+                        banned_keys.push(key);
+                    }
+                    if banned_keys.len() >= 4 {
+                        break;
+                    }
+                }
+                for key in &banned_keys {
+                    push_extra(
+                        graph.candidate_paths_banned(
+                            a,
+                            b,
+                            5,
+                            2.0,
+                            None,
+                            None,
+                            std::slice::from_ref(key),
+                        ),
+                        &mut extra,
+                        &mut seen,
+                    );
+                    push_extra(
+                        graph.candidate_paths_banned(
+                            a,
+                            b,
+                            10,
+                            1.5,
+                            weights,
+                            Some(&weight_key),
+                            std::slice::from_ref(key),
+                        ),
+                        &mut extra,
+                        &mut seen,
+                    );
                 }
             }
             if !extra.is_empty() {
@@ -4086,7 +4351,7 @@ fn compose_across_regions(
     compose_across_regions_cmp(store, graph, from, to, vc, allow_multi, fallback, None)
 }
 
-/// compare_dist: P5大回り合成比較。Some(グラフ解距離) のとき同一
+/// compare_dist: P5大回り合成比較。Some((グラフ解距離, グラフ解通常料金)) のとき同一
 /// グラフ成分でも合成を評価し、mate絞り込みを楕円方式に替える。
 fn compose_across_regions_cmp(
     store: &Store,
@@ -4096,12 +4361,16 @@ fn compose_across_regions_cmp(
     vc: VehicleClass,
     allow_multi: bool,
     fallback: bool,
-    compare_dist: Option<f64>,
+    compare_dist: Option<(f64, f64)>,
 ) -> Option<CompResult> {
     let terminal_nets = &store.statics.terminal_nets;
     // leg キャッシュは両モード・全段（light/heavy/multi/再試行）で共有する。
     let mut leg_caches = LegCaches::default();
     let run_mode = |mode: ComposeMode, leg_caches: &mut LegCaches| -> Option<CompResult> {
+        // leg_union: P5比較合成では予算を広げる。千葉東→東京型は
+        // 安いポータルlegが pops 予算を食い、アクアライン合成
+        // （通常料金では中位）に届かなかった。
+        let union_budget = crate::flags::flags().leg_union && compare_dist.is_some();
         let light = compose_run(
             store,
             graph,
@@ -4114,7 +4383,7 @@ fn compose_across_regions_cmp(
                 evals: 0,
                 max_evals: 0,
                 pops: 0,
-                max_pops: 40,
+                max_pops: if union_budget { 96 } else { 40 },
             },
             false,
             fallback,
@@ -4128,7 +4397,9 @@ fn compose_across_regions_cmp(
                 .any(|leg| leg.pair_net.as_ref().map(|n| terminal_nets.contains_key(n)).unwrap_or(false)),
             None => false,
         };
-        let mut heavy_budget = if light.is_some() {
+        let mut heavy_budget = if union_budget {
+            Budget { evals: 0, max_evals: 96, pops: 0, max_pops: 96 }
+        } else if light.is_some() {
             Budget {
                 evals: 0,
                 max_evals: if light_uses_terminal_net { 48 } else { 16 },
@@ -4203,9 +4474,9 @@ fn compose_across_regions_cmp(
         }
         let mut multi_budget = Budget {
             evals: 0,
-            max_evals: 128,
+            max_evals: if union_budget { 160 } else { 128 },
             pops: 0,
-            max_pops: 128,
+            max_pops: if union_budget { 160 } else { 128 },
         };
         let multi =
             compose_run(store, graph, from, to, vc, mode, true, &mut multi_budget, true, fallback, leg_caches, compare_dist)
@@ -4251,6 +4522,62 @@ fn compose_across_regions_cmp(
             return normal;
         }
         return run_mode(ComposeMode::Etc, &mut leg_caches);
+    }
+    if crate::flags::flags().leg_union {
+        if let Some((_, leg_normal)) = compare_dist {
+            // leg_union + P5比較: 大回り脱出が目的のため、グラフ解
+            // より通常料金が安いモード候補の中で最短距離を選ぶ。
+            // 通常最安の東回り合成（千葉東→東京193.9km/6,550円）が
+            // 公式級のアクアライン合成（133.1km/8,210円）を阻む
+            // 問題への対処。該当候補が無ければ従来の通常優先選択に
+            // 落ちる（採用条件で弾かれる）。
+            let normal_c = run_mode(ComposeMode::Normal, &mut leg_caches);
+            trace_stage("compose_mode_normal", normal_c.as_ref().map(|c| &c.fares), normal_c.as_ref().map(|c| c.dist));
+            let etc_c = run_mode(ComposeMode::Etc, &mut leg_caches);
+            trace_stage("compose_mode_etc", etc_c.as_ref().map(|c| &c.fares), etc_c.as_ref().map(|c| c.dist));
+            let mut cands: Vec<CompResult> = Vec::new();
+            if let Some(c) = normal_c { cands.push(c); }
+            if let Some(c) = etc_c { cands.push(c); }
+            let eligible: Vec<&CompResult> = cands
+                .iter()
+                .filter(|c| c.fares.normal.map(|n| n < leg_normal).unwrap_or(false))
+                .collect();
+            if !eligible.is_empty() {
+                let best_dist = eligible
+                    .iter()
+                    .map(|c| c.dist)
+                    .fold(f64::INFINITY, f64::min);
+                // 最短候補を所有権ごと取り出す（同距離は通常安い方）。
+                let mut best: Option<CompResult> = None;
+                for c in cands {
+                    if c.fares.normal.map(|n| n < leg_normal).unwrap_or(false)
+                        && (c.dist - best_dist).abs() < 1e-9
+                    {
+                        let better = match &best {
+                            None => true,
+                            Some(b) => c.fares.normal.unwrap_or(f64::INFINITY)
+                                < b.fares.normal.unwrap_or(f64::INFINITY),
+                        };
+                        if better {
+                            best = Some(c);
+                        }
+                    }
+                }
+                return best;
+            }
+            // 該当なし: 通常優先で1つ返す（採用条件で弾かれる）。
+            let mut best: Option<CompResult> = None;
+            for c in cands {
+                let better = match &best {
+                    None => true,
+                    Some(b) => fare_key_select(&c.fares, c.dist) < fare_key_select(&b.fares, b.dist),
+                };
+                if better {
+                    best = Some(c);
+                }
+            }
+            return best;
+        }
     }
     if normal_pool_fix() && !etc_priority() {
         // normal_pool_fix: 両モードの候補を fare_key
@@ -4322,7 +4649,7 @@ fn compose_run(
     multi_state: bool,
     fallback: bool,
     leg_caches: &mut LegCaches,
-    compare_dist: Option<f64>,
+    compare_dist: Option<(f64, f64)>,
 ) -> Option<CompResult> {
     let fixed = store.meta.fixed.as_ref()?;
     if fixed.portals.as_ref().map(|p| p.is_empty()).unwrap_or(true) && fixed.gateways.is_none() {
@@ -4495,6 +4822,10 @@ fn compose_run(
         last_eval_cost: i64,
         /// 直近の計算が予算超過で打ち切られたか（共有してはいけない）。
         last_budget_blocked: bool,
+        /// P5比較モード（leg_union 時は直接グラフlegを除外し
+        /// ポータル合成を強制する。比較対象のグラフ解そのものを
+        /// 合成結果として返すのは無意味で、予算も食うため）。
+        compare_mode: bool,
     }
     impl<'a> LegEvaluator<'a> {
         fn leg_between(&mut self, u: &str, v: &str, budget: &mut Budget) -> Option<CompLeg> {
@@ -4646,6 +4977,13 @@ fn compose_run(
             }
             let ru = ru.unwrap();
             if ru.starts_with("G:") {
+                if crate::flags::flags().leg_union
+                    && self.compare_mode
+                    && u == self.trip_from
+                    && v == self.trip_to
+                {
+                    return None;
+                }
                 if !self.allow_graph_legs {
                     let leg = kv_only_leg(store, self.graph, u, v, self.vc)?;
                     return Some(CompLeg::new(std::rc::Rc::new(leg), u, v));
@@ -4754,6 +5092,7 @@ fn compose_run(
         },
         last_eval_cost: 0,
         last_budget_blocked: false,
+        compare_mode: compare_dist.is_some(),
     };
 
     let leg_cost = |leg: &CompLeg| -> Option<f64> {
@@ -4780,7 +5119,7 @@ fn compose_run(
         // P5比較モード: region_dist方式は同一Gで全滅するため、
         // 楕円絞り込み（直線(from,v)+直線(v,to) <= グラフ解×0.98、
         // 小さい順に上限32件）に替える。
-        if let Some(gdist) = compare_dist {
+        if let Some((gdist, _)) = compare_dist {
             if allow_graph_legs {
                 let mut scored: Vec<(f64, String)> = mate_list
                     .into_iter()
@@ -4798,7 +5137,7 @@ fn compose_run(
                     })
                     .collect();
                 scored.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-                scored.truncate(32);
+                scored.truncate(if crate::flags::flags().leg_union { 48 } else { 32 });
                 return scored.into_iter().map(|(_, v)| v).collect();
             }
             return mate_list;
@@ -8107,7 +8446,7 @@ fn get_fare_inner(
                         vc,
                         true,
                         fallback,
-                        Some(leg.dist),
+                        Some((leg.dist, normal)),
                     ) {
                         let adopt = comp.fares.normal.map(|n| n < normal).unwrap_or(false)
                             && comp.dist < leg.dist
@@ -8318,6 +8657,63 @@ fn get_fare_checked(store: &Store, graph: Option<&Graph>, from: &str, to: &str, 
         }
     }
     let _ = base_retryable;
+    // no_answer_rescue（2026-12-31 山田24是正）: 全段無回答で
+    // 端点に方向制限がある OD に限り、構造規則B（置換型）だけを
+    // 迂回して再試行する。既存回答は変えない。採用条件:
+    // 方向判定 Violation でない・物理検査OK・経路全体方向違反
+    // なし（規則A/折り返し含む）・逆向き OD に回答があり距離が
+    // 逆向きの1.5倍+10km以内・直線距離の2.5倍+30km以内。
+    // 逆向き照合は置換型（公式が代替ICで答え半ICでは答えない）
+    // の無条件復活を防ぐための条件で、山田型（逆向き77.0kmに
+    // 対し76.6km）は満たす。
+    if depth == 0
+        && crate::flags::flags().no_answer_rescue
+        && matches!(
+            &base,
+            FareResult::Err(reason) if reason == "no_route_in_graph" || reason == "no_data"
+        )
+        && endpoint_direction_restricted(store, graph, from, to)
+    {
+        set_subst_bypass(true);
+        let (rescue, _) = get_fare_checked_attempt(store, graph, from, to, vc, true, false);
+        set_subst_bypass(false);
+        if std::env::var_os("RSFARE_DEBUG_RESCUE").is_some() {
+            eprintln!("RESCUE {from}->{to} attempt={:?}", match &rescue { FareResult::Ok(b) => format!("ok dist={:?} fares={:?} path={:?}", b.distance_km, b.fares, b.passed.iter().map(|(i,_)| i.clone()).collect::<Vec<_>>()), FareResult::Err(r) => format!("err {r}") });
+        }
+        if let FareResult::Ok(body) = rescue {
+            let path: Vec<String> = body.passed.iter().map(|(id, _)| id.clone()).collect();
+            let dist = body.distance_km.unwrap_or(f64::INFINITY);
+            let straight = straight_dist_km(store, from, to);
+            let reverse = get_fare_checked(store, graph, to, from, vc, depth + 1);
+            let reverse_ok = match &reverse {
+                FareResult::Ok(rb) => rb
+                    .distance_km
+                    .map(|rd| dist <= rd * 1.5 + 10.0)
+                    .unwrap_or(false),
+                FareResult::Err(_) => false,
+            };
+            if std::env::var_os("RSFARE_DEBUG_RESCUE").is_some() {
+                eprintln!("RESCUE {from}->{to} dist={dist} straight={straight} reverse_ok={reverse_ok} phys={} entry={:?} exit={:?} pdv={:?}", physical_ok(graph, &path), entry_verdict(store, graph, from, &path, Some(to), Some(vc)), exit_verdict(store, graph, to, &path, Some(from), Some(vc)), path_direction_violation(store, graph, from, to, &path, true, Some(vc)));
+            }
+            // 検証の経路全体検査でも規則Bだけは迂回したまま見る
+            // （規則A・折り返し・端点方向は通常どおり）。
+            set_subst_bypass(true);
+            let pdv_ok =
+                path_direction_violation(store, graph, from, to, &path, true, Some(vc)).is_none();
+            set_subst_bypass(false);
+            if reverse_ok
+                && physical_ok(graph, &path)
+                && entry_verdict(store, graph, from, &path, Some(to), Some(vc))
+                    != DirVerdict::Violation
+                && exit_verdict(store, graph, to, &path, Some(from), Some(vc))
+                    != DirVerdict::Violation
+                && pdv_ok
+                && (straight <= 0.0 || dist <= straight * 2.5 + 30.0)
+            {
+                base = FareResult::Ok(body);
+            }
+        }
+    }
     // detour_guard_revived: 弱スキャン連続限定で復活した候補
     // （revived_by_weakscan）に限り、回答距離が直線距離の2倍
     // 以上かつ差50km以上の大回りは無回答にする。基準は

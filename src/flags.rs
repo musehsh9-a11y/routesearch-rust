@@ -89,6 +89,20 @@
 //     超過>60kmかつ両端ポータル近接50kmで同一ネットのとき、
 //     同一グラフ成分のポータル合成を評価し、通常料金・距離とも
 //     厳密に小さく端点方向が確定OKの場合のみ採用。all= 対象外。
+//   terminal_portal_strict 既定 OFF
+//     終端ポータル跳躍の厳格化（2026-12-31 千葉東→東京是正）。
+//     方向制限のある端点で最初/最後の hop がポータル双子・別路線
+//     跳躍の場合、射影符号で確定OKでなければ Violation とする
+//     （Unknown 素通り解消）。all= 対象外。
+//   leg_union       既定 OFF
+//     leg候補和集合（2026-12-31 山田24・値上げ561是正）。候補
+//     生成枠拡大＋禁止辺再生成で南/北回り両保持し、候補ごとに
+//     restricted pair・方向・物理検査を通して通常料金で比較。
+//     P5比較合成の予算拡大・直接グラフleg除外も含む。all= 対象外。
+//   no_answer_rescue 既定 OFF
+//     無回答救済（2026-12-31 山田24是正）。通常探索が全て
+//     無回答の場合のみ中継合成を試し、既存回答は変えない。
+//     all= 対象外。
 //   lawler          既定 ON
 //     Yen法の Lawler 改良（6844d73、spur開始位置の繰上げ）。
 //     OFF: 古典的 Yen（毎回 spur を先頭から）。
@@ -121,6 +135,9 @@ pub struct Flags {
     pub twin_ban: bool,
     pub tie_rescue: bool,
     pub detour_compare: bool,
+    pub terminal_portal_strict: bool,
+    pub leg_union: bool,
+    pub no_answer_rescue: bool,
 }
 
 impl Default for Flags {
@@ -150,12 +167,15 @@ impl Default for Flags {
             tie_rescue: false,
             // P5大回り合成比較（測定用、既定OFF）。
             detour_compare: false,
+            terminal_portal_strict: false,
+            leg_union: false,
+            no_answer_rescue: false,
         }
     }
 }
 
 /// (名前, 環境変数名) の一覧。summary の並びもこの順。
-pub const FLAG_NAMES: [(&str, &str); 18] = [
+pub const FLAG_NAMES: [(&str, &str); 21] = [
     ("etc_priority", "RSFARE_FLAG_ETC_PRIORITY"),
     ("dir_verdict", "RSFARE_FLAG_DIR_VERDICT"),
     ("structural_guard", "RSFARE_FLAG_STRUCTURAL_GUARD"),
@@ -174,6 +194,9 @@ pub const FLAG_NAMES: [(&str, &str); 18] = [
     ("twin_ban", "RSFARE_FLAG_TWIN_BAN"),
     ("tie_rescue", "RSFARE_FLAG_TIE_RESCUE"),
     ("detour_compare", "RSFARE_FLAG_DETOUR_COMPARE"),
+    ("terminal_portal_strict", "RSFARE_FLAG_TERMINAL_PORTAL_STRICT"),
+    ("leg_union", "RSFARE_FLAG_LEG_UNION"),
+    ("no_answer_rescue", "RSFARE_FLAG_NO_ANSWER_RESCUE"),
 ];
 
 impl Flags {
@@ -197,6 +220,9 @@ impl Flags {
             "twin_ban" => self.twin_ban = value,
             "tie_rescue" => self.tie_rescue = value,
             "detour_compare" => self.detour_compare = value,
+            "terminal_portal_strict" => self.terminal_portal_strict = value,
+            "leg_union" => self.leg_union = value,
+            "no_answer_rescue" => self.no_answer_rescue = value,
             "all" => {
                 self.etc_priority = value;
                 self.dir_verdict = value;
@@ -231,6 +257,9 @@ impl Flags {
             "twin_ban" => self.twin_ban,
             "tie_rescue" => self.tie_rescue,
             "detour_compare" => self.detour_compare,
+            "terminal_portal_strict" => self.terminal_portal_strict,
+            "leg_union" => self.leg_union,
+            "no_answer_rescue" => self.no_answer_rescue,
             _ => unreachable!("FLAG_NAMES 以外: {name}"),
         }
     }
@@ -328,6 +357,9 @@ mod tests {
         assert!(!f.twin_ban);
         assert!(!f.tie_rescue);
         assert!(!f.detour_compare);
+        assert!(!f.terminal_portal_strict);
+        assert!(!f.leg_union);
+        assert!(!f.no_answer_rescue);
     }
 
     #[test]
@@ -340,7 +372,7 @@ mod tests {
         assert!(!f.lawler);
         assert_eq!(
             f.summary(),
-            "etc_priority=0,dir_verdict=1,structural_guard=0,route_positions=0,final_rescue=0,physical_check=0,lawler=0,weakscan_contiguous=1,candidate_pool_fix=0,normal_pool_fix=0,slot_null_avoid=0,rescue_compare=0,detour_guard_revived=0,portal_violation_fix=0,rule_a_twin=0,twin_ban=0,tie_rescue=0,detour_compare=0"
+            "etc_priority=0,dir_verdict=1,structural_guard=0,route_positions=0,final_rescue=0,physical_check=0,lawler=0,weakscan_contiguous=1,candidate_pool_fix=0,normal_pool_fix=0,slot_null_avoid=0,rescue_compare=0,detour_guard_revived=0,portal_violation_fix=0,rule_a_twin=0,twin_ban=0,tie_rescue=0,detour_compare=0,terminal_portal_strict=0,leg_union=0,no_answer_rescue=0"
         );
     }
 
