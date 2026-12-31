@@ -1927,6 +1927,50 @@ fn terminal_jump_sign(
     Some(Some(sign_i64(diff)))
 }
 
+/// endpoint_portal_block: 旅程端点直後の hop 列がデータの
+/// entry/exit_blocked_hops と前方一致するか。要素はノードID or
+/// 路線ID。entry は path[1..]、exit は path[..len-1] の末尾列で見る。
+fn endpoint_hops_blocked(
+    store: &Store,
+    endpoint: &str,
+    path: &[String],
+    entry: bool,
+) -> bool {
+    if !crate::flags::flags().endpoint_portal_block || path.len() < 2 {
+        return false;
+    }
+    let em = match node_meta(store, endpoint) {
+        Some(m) => m,
+        None => return false,
+    };
+    let seqs = if entry { &em.entry_blocked_hops } else { &em.exit_blocked_hops };
+    if seqs.is_empty() {
+        return false;
+    }
+    // 経路が端点で始まる/終わる場合のみ（leg経路・step経路とも満たす）
+    if entry && path.first().map(|s| s.as_str()) != Some(endpoint) {
+        return false;
+    }
+    if !entry && path.last().map(|s| s.as_str()) != Some(endpoint) {
+        return false;
+    }
+    let hop_match = |pat: &str, node: &str| -> bool {
+        pat == node
+            || node_meta(store, node).map(|m| m.route == pat).unwrap_or(false)
+    };
+    seqs.iter().any(|seq| {
+        if seq.is_empty() || seq.len() > path.len() - 1 {
+            return false;
+        }
+        if entry {
+            seq.iter().enumerate().all(|(i, pat)| hop_match(pat, &path[1 + i]))
+        } else {
+            let start = path.len() - 1 - seq.len();
+            seq.iter().enumerate().all(|(i, pat)| hop_match(pat, &path[start + i]))
+        }
+    })
+}
+
 fn entry_verdict(
     store: &Store,
     graph: Option<&Graph>,
@@ -1935,6 +1979,9 @@ fn entry_verdict(
     peer: Option<&str>,
     vc: Option<VehicleClass>,
 ) -> DirVerdict {
+    if endpoint_hops_blocked(store, from_id, path, true) {
+        return DirVerdict::Violation;
+    }
     let dir = match node_meta(store, from_id).and_then(|m| m.entry_dir) {
         Some(d) => d,
         None => return DirVerdict::Ok,
@@ -2021,6 +2068,9 @@ fn exit_verdict(
     peer: Option<&str>,
     vc: Option<VehicleClass>,
 ) -> DirVerdict {
+    if endpoint_hops_blocked(store, to_id, path, false) {
+        return DirVerdict::Violation;
+    }
     let dir = match node_meta(store, to_id).and_then(|m| m.exit_dir) {
         Some(d) => d,
         None => return DirVerdict::Ok,
@@ -3818,8 +3868,49 @@ fn leg_fare_uncached(
                 }
             }
             if !banned.is_empty() {
-                if let Some(sp) = graph.shortest_path_banned_edges(a, b, &banned) {
-                    if dir_ok_path(&sp.1) {
+                // fix_chiba_cluster: 禁止辺最短路が restricted pair に
+                // 触れる場合に None で諦めず、制限準拠の次善最短路を
+                // 使う。千葉東発→三陸道型では、出口方向に反する最終辺を
+                // 禁止した最短路が千葉東-大宮-千葉東JCT（restricted
+                // pair）経由の北回りになり None 化し、南回り→東関東→
+                // 圏央道北回りの合法経路が生成されなかった（無回答化29件）。
+                // leg_union フラグ下・直接OD legでのみ有効化する。
+                // 合成の部分legで準拠長経路を返すと、安いチェーン候補を
+                // 押しのけて値上げになる型があった（山田→下総 ordinary
+                // 2,090円→7,110円、クラスタ測定で確認）。
+                // 千葉東発着に限定する: 一般の直接legで準拠長経路を
+                // 返すと、端点方向の符号判定が逆の leg（塩沢石打→鶴岡
+                // ordinary 4,340円/267.3km→10,400円/513.7km、標本測定）
+                // で安いチェーン候補を押しのける。
+                let use_compliant = crate::flags::flags().leg_union
+                    && is_direct_od_leg(endpoint_dir, a, b)
+                    && (a == "FUTTSU_TATEYAMA-01" || b == "FUTTSU_TATEYAMA-01");
+                let sp = if use_compliant {
+                    graph.shortest_path_banned_edges_compliant(a, b, &banned)
+                } else {
+                    graph.shortest_path_banned_edges(a, b, &banned)
+                };
+                if let Some(sp) = sp {
+                    // 準拠候補が最終段 detour_guard_revived で必ず
+                    // 落ちる形（復活候補かつ直線2倍以上・差50km以上）
+                    // なら採用しない。採用すると直接leg回答として
+                    // 合成・チェーン段を押しのけた上で最終ガードで
+                    // 無回答化する（千葉東→みえ朝日 ordinary:
+                    // 準拠候補662.3km/15,540円が合成回答524.5km/
+                    // 14,960円を押しのけて無回答化、2027-01-01）。
+                    // 落としても最終結果は無回答か合成段の回答で、
+                    // ガードON条件では悪化しない。直線2.5倍以上は
+                    // detour_compare の合成比較機会があるため触らない。
+                    let straight = straight_dist_km(store, a, b);
+                    let sp_dist = js_round(sp.0 * 10.0) / 10.0;
+                    let guard_doomed = use_compliant
+                        && crate::flags::flags().detour_guard_revived
+                        && straight > 0.0
+                        && sp_dist >= straight * 2.0
+                        && sp_dist < straight * 2.5
+                        && sp_dist - straight >= 50.0
+                        && revived_by_weakscan(store, Some(graph), a, b, &sp.1, Some(vc));
+                    if !guard_doomed && dir_ok_path(&sp.1) {
                         price_candidates(
                             &[(sp.0, sp.1, false)],
                             &mut priced,
@@ -3945,7 +4036,19 @@ fn leg_fare_uncached(
     // 無条件和集合だと千葉東898是正（大宮Uターン型）が戻るため、
     // ゲートと検査は外さない。範囲はクラスタ発着（上限473,638件）
     // に限る測定用フラグ。
-    if crate::flags::flags().leg_union && fare_candidates && best.is_some() {
+    // fix_chiba_cluster (2026-12-31): best が無い leg でも発動する。
+    // 千葉東発着無回答化29件は直接 leg の候補が全て方向棄却され
+    // best=None のまま leg_union が発動せず、南回り→東関東→圏央道
+    // 北回りの合法候補が生成されなかった。追加候補は従来どおり
+    // p3_added ゲート（best=None 時は許容）・方向・物理・restricted
+    // pair 検査を通る。
+    // best=None での発動は千葉東発着legに限る（無回答化29件は全て
+    // 千葉東発着）。一般の best=None leg で発動させると、部分legの
+    // 長経路候補が安いチェーンを押しのける値上げ型が出た。
+    if crate::flags::flags().leg_union
+        && fare_candidates
+        && (best.is_some() || a == "FUTTSU_TATEYAMA-01" || b == "FUTTSU_TATEYAMA-01")
+    {
         let cluster_route = |id: &str| -> bool {
             node_meta(store, id)
                 .map(|m| m.route == "CHIBA_TOGANE" || m.route == "KEIYO")
@@ -3990,33 +4093,68 @@ fn leg_fare_uncached(
                     extra.push((graph.path_distance(&c.1), c.1, true));
                 }
             };
-            push_extra(
-                graph.candidate_paths(a, b, 15, 2.0, None, None),
-                &mut extra,
-                &mut seen,
-            );
-            push_extra(
-                graph.candidate_paths(a, b, 20, 1.5, weights, Some(&weight_key)),
-                &mut extra,
-                &mut seen,
-            );
-            // 現行最良経路のクラスタ辺を1本ずつ禁止して再生成する。
-            if let Some((_, best_cand)) = &best {
+            // fix_chiba_cluster: 禁止辺再生成を枠拡大より先に行い、
+            // 優先辺（大宮⇔千葉東JCT 新辺、京葉道西進辺）を必ず含める。
+            // 従来は枠拡大で extra 上限40が埋まり、現行最良経路の
+            // 先頭4辺（千葉東金道内）しか禁止されず、京葉西進を
+            // 禁止して東関東道経由を強制する生成が起きなかった。
+            {
                 let mut banned_keys: Vec<String> = Vec::new();
-                for w in best_cand.1.windows(2) {
-                    if !(cluster_route(&w[0]) || cluster_route(&w[1])) {
-                        continue;
-                    }
-                    let key = if w[0] < w[1] {
-                        format!("{}\0{}", w[0], w[1])
+                let mut push_key = |u: &str, v: &str, banned_keys: &mut Vec<String>| {
+                    let key = if u < v {
+                        format!("{u}\0{v}")
                     } else {
-                        format!("{}\0{}", w[1], w[0])
+                        format!("{v}\0{u}")
                     };
                     if !banned_keys.contains(&key) {
                         banned_keys.push(key);
                     }
-                    if banned_keys.len() >= 4 {
-                        break;
+                };
+                // 優先辺: (1) 大宮⇔千葉東JCT（追加辺。禁止で旧グラフ
+                // 候補を復活） (2) 京葉道西進辺（禁止で貝塚から東関東道
+                // 北上を強制）。生成コストを抑えるため、現行最良経路が
+                // 実際に使う優先辺だけを禁止する（best=None の場合は
+                // 全優先辺）。秋田→市原鶴舞型は最良経路が大宮⇔JCT辺を
+                // 使うため (1) で南回り候補が復活する。
+                let priority: [(&str, &str); 4] = [
+                    ("FUTTSU_TATEYAMA-02", "KEIYO-14"),
+                    ("KEIYO-13", "KEIYO-12"),
+                    ("KEIYO-14", "KEIYO-13"),
+                    ("KEIYO-12", "KEIYO-11"),
+                ];
+                match &best {
+                    None => {
+                        for (u, v) in priority {
+                            push_key(u, v, &mut banned_keys);
+                        }
+                    }
+                    // 優先辺禁止は直接OD legのみ（部分legでは従来の
+                    // クラスタ辺禁止のみ。市原鶴舞型の悪化回避）。
+                    Some((_, best_cand)) if is_direct_od_leg(endpoint_dir, a, b) => {
+                        for (u, v) in priority {
+                            if best_cand
+                                .1
+                                .windows(2)
+                                .any(|w| (w[0] == u && w[1] == v) || (w[0] == v && w[1] == u))
+                            {
+                                push_key(u, v, &mut banned_keys);
+                            }
+                        }
+                    }
+                    Some(_) => {}
+                }
+                // (3) 現行最良経路のクラスタ辺（最大4本まで、従来どおり）
+                if let Some((_, best_cand)) = &best {
+                    let mut n_best = 0usize;
+                    for w in best_cand.1.windows(2) {
+                        if !(cluster_route(&w[0]) || cluster_route(&w[1])) {
+                            continue;
+                        }
+                        push_key(&w[0], &w[1], &mut banned_keys);
+                        n_best += 1;
+                        if n_best >= 4 {
+                            break;
+                        }
                     }
                 }
                 for key in &banned_keys {
@@ -4048,6 +4186,16 @@ fn leg_fare_uncached(
                     );
                 }
             }
+            push_extra(
+                graph.candidate_paths(a, b, 15, 2.0, None, None),
+                &mut extra,
+                &mut seen,
+            );
+            push_extra(
+                graph.candidate_paths(a, b, 20, 1.5, weights, Some(&weight_key)),
+                &mut extra,
+                &mut seen,
+            );
             if !extra.is_empty() {
                 price_candidates(&extra, &mut priced, &mut best, &mut saw_dir_invalid);
             }
@@ -7771,10 +7919,18 @@ fn endpoint_direction_restricted(
     from: &str,
     to: &str,
 ) -> bool {
-    let entry_restricted = node_meta(store, from).and_then(|m| m.entry_dir).is_some()
+    let entry_restricted = (crate::flags::flags().endpoint_portal_block
+        && node_meta(store, from)
+            .map(|m| !m.entry_blocked_hops.is_empty())
+            .unwrap_or(false))
+        || node_meta(store, from).and_then(|m| m.entry_dir).is_some()
         && entry_peer_decision(store, graph, from, Some(to)) != Some(true);
-    let exit_restricted = node_meta(store, to).and_then(|m| m.exit_dir).is_some()
-        && exit_peer_decision(store, graph, to, Some(from)) != Some(true);
+    let exit_restricted = (crate::flags::flags().endpoint_portal_block
+        && node_meta(store, to)
+            .map(|m| !m.exit_blocked_hops.is_empty())
+            .unwrap_or(false))
+        || node_meta(store, to).and_then(|m| m.exit_dir).is_some()
+            && exit_peer_decision(store, graph, to, Some(from)) != Some(true);
     entry_restricted || exit_restricted
 }
 

@@ -103,6 +103,11 @@
 //     無回答救済（2026-12-31 山田24是正）。通常探索が全て
 //     無回答の場合のみ中継合成を試し、既存回答は変えない。
 //     all= 対象外。
+//   endpoint_portal_block 既定 OFF
+//     端点ポータル跳躍の明示禁止（2026-12-31 狩場・小田原西・
+//     小牧是正）。データの entry/exit_blocked_hops（ノードID or
+//     路線IDの列）が旅程端点直後の hop 列と前方一致したら
+//     Violation。中間JCT通過には効かない。all= 対象外。
 //   lawler          既定 ON
 //     Yen法の Lawler 改良（6844d73、spur開始位置の繰上げ）。
 //     OFF: 古典的 Yen（毎回 spur を先頭から）。
@@ -138,6 +143,7 @@ pub struct Flags {
     pub terminal_portal_strict: bool,
     pub leg_union: bool,
     pub no_answer_rescue: bool,
+    pub endpoint_portal_block: bool,
 }
 
 impl Default for Flags {
@@ -170,12 +176,13 @@ impl Default for Flags {
             terminal_portal_strict: false,
             leg_union: false,
             no_answer_rescue: false,
+            endpoint_portal_block: false,
         }
     }
 }
 
 /// (名前, 環境変数名) の一覧。summary の並びもこの順。
-pub const FLAG_NAMES: [(&str, &str); 21] = [
+pub const FLAG_NAMES: [(&str, &str); 22] = [
     ("etc_priority", "RSFARE_FLAG_ETC_PRIORITY"),
     ("dir_verdict", "RSFARE_FLAG_DIR_VERDICT"),
     ("structural_guard", "RSFARE_FLAG_STRUCTURAL_GUARD"),
@@ -197,6 +204,7 @@ pub const FLAG_NAMES: [(&str, &str); 21] = [
     ("terminal_portal_strict", "RSFARE_FLAG_TERMINAL_PORTAL_STRICT"),
     ("leg_union", "RSFARE_FLAG_LEG_UNION"),
     ("no_answer_rescue", "RSFARE_FLAG_NO_ANSWER_RESCUE"),
+    ("endpoint_portal_block", "RSFARE_FLAG_ENDPOINT_PORTAL_BLOCK"),
 ];
 
 impl Flags {
@@ -223,6 +231,7 @@ impl Flags {
             "terminal_portal_strict" => self.terminal_portal_strict = value,
             "leg_union" => self.leg_union = value,
             "no_answer_rescue" => self.no_answer_rescue = value,
+            "endpoint_portal_block" => self.endpoint_portal_block = value,
             "all" => {
                 self.etc_priority = value;
                 self.dir_verdict = value;
@@ -260,6 +269,7 @@ impl Flags {
             "terminal_portal_strict" => self.terminal_portal_strict,
             "leg_union" => self.leg_union,
             "no_answer_rescue" => self.no_answer_rescue,
+            "endpoint_portal_block" => self.endpoint_portal_block,
             _ => unreachable!("FLAG_NAMES 以外: {name}"),
         }
     }
@@ -372,7 +382,7 @@ mod tests {
         assert!(!f.lawler);
         assert_eq!(
             f.summary(),
-            "etc_priority=0,dir_verdict=1,structural_guard=0,route_positions=0,final_rescue=0,physical_check=0,lawler=0,weakscan_contiguous=1,candidate_pool_fix=0,normal_pool_fix=0,slot_null_avoid=0,rescue_compare=0,detour_guard_revived=0,portal_violation_fix=0,rule_a_twin=0,twin_ban=0,tie_rescue=0,detour_compare=0,terminal_portal_strict=0,leg_union=0,no_answer_rescue=0"
+            "etc_priority=0,dir_verdict=1,structural_guard=0,route_positions=0,final_rescue=0,physical_check=0,lawler=0,weakscan_contiguous=1,candidate_pool_fix=0,normal_pool_fix=0,slot_null_avoid=0,rescue_compare=0,detour_guard_revived=0,portal_violation_fix=0,rule_a_twin=0,twin_ban=0,tie_rescue=0,detour_compare=0,terminal_portal_strict=0,leg_union=0,no_answer_rescue=0,endpoint_portal_block=0"
         );
     }
 

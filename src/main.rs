@@ -42,7 +42,7 @@ use types::VEHICLE_CLASSES;
 
 // エンジン版。計算結果に影響し得る変更を入れたら必ず上げること。
 // manifest に記録され、再開判定で照合される（旧版の結果を再利用しない）。
-const ENGINE_VERSION: &str = "rsfare-17"; // rsfare-16 + 千葉東→東京/山田24/値上げ561是正フラグ3本（terminal_portal_strict/leg_union/no_answer_rescue、既定OFF）。フラグはmanifestにも記録
+const ENGINE_VERSION: &str = "rsfare-19"; // rsfare-18 + 千葉準拠候補のdetour_guard確定落ち不採用（千葉東→みえ朝日無回答化是正）。フラグはmanifestにも記録
 
 fn parse_args(args: &[String]) -> (Vec<String>, HashMap<String, String>, HashSet<String>) {
     let mut positional = Vec::new();

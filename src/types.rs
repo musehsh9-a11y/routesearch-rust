@@ -177,6 +177,13 @@ pub struct NodeMeta {
     /// FIX68: 方向制限で到達不可の相手 (ノードID or 路線ID)
     pub blocked_to: Vec<String>,
     pub blocked_from: Vec<String>,
+    /// endpoint_portal_block: 旅程端点（一般道出入）から使えない
+    /// 最初/最後の hop 列。要素はノードID or 路線IDで、経路の
+    /// 先頭（entry）/末尾（exit）直後の列と前方一致したら違反。
+    /// 中間通過（JCT接続）には適用しない（entry/exit_verdict は
+    /// 旅程端点に対してのみ呼ばれる）。
+    pub entry_blocked_hops: Vec<Vec<String>>,
+    pub exit_blocked_hops: Vec<Vec<String>>,
 }
 
 #[derive(Clone, Debug)]

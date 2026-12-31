@@ -184,6 +184,20 @@ fn opt_f(v: &Value) -> Option<f64> {
     v.as_f64()
 }
 
+fn parse_hops(v: &Value) -> Vec<Vec<String>> {
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|seq| {
+                    seq.as_array()
+                        .map(|s2| s2.iter().map(|x| s(x)).collect::<Vec<String>>())
+                })
+                .filter(|seq| !seq.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn parse_nodes(v: &Value) -> Vec<NodeMeta> {
     let arr = v.get("nodes").and_then(|x| x.as_array());
     let mut out = Vec::new();
@@ -215,6 +229,8 @@ fn parse_nodes(v: &Value) -> Vec<NodeMeta> {
                     .as_array()
                     .map(|a| a.iter().map(|x| s(x)).collect())
                     .unwrap_or_default(),
+                entry_blocked_hops: parse_hops(&n["entry_blocked_hops"]),
+                exit_blocked_hops: parse_hops(&n["exit_blocked_hops"]),
             });
         }
     }

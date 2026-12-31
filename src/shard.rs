@@ -712,6 +712,8 @@ mod tests {
                 access: None,
                 blocked_to: Vec::new(),
                 blocked_from: Vec::new(),
+                entry_blocked_hops: Vec::new(),
+                exit_blocked_hops: Vec::new(),
             })
             .collect();
         build_meta("test-v1", &nodes, &[]).unwrap()
