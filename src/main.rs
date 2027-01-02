@@ -27,7 +27,7 @@ mod shard;
 mod types;
 
 use data::{load_store, Store};
-use fare::{get_fare, to_class_result, FareResult};
+use fare::{get_fare, synth_opts_summary, synth_stats_summary, to_class_result, FareResult};
 use shard::{
     build_meta, encode_meta, encode_shard_range, merge_shard_parts,
     parse_meta_header, parse_shard, validate_encodable, ClassResult,
@@ -42,7 +42,7 @@ use types::VEHICLE_CLASSES;
 
 // エンジン版。計算結果に影響し得る変更を入れたら必ず上げること。
 // manifest に記録され、再開判定で照合される（旧版の結果を再利用しない）。
-const ENGINE_VERSION: &str = "rsfare-19"; // rsfare-18 + 千葉準拠候補のdetour_guard確定落ち不採用（千葉東→みえ朝日無回答化是正）。フラグはmanifestにも記録
+const ENGINE_VERSION: &str = "rsfare-23"; // rsfare-22 + 合成救済の計算量対策（ゲート前倒し・第2段は逆向き回答ありのみ・部分区間キャッシュ共有・車種共通化と時間上限は環境変数/CLIで任意有効化、2027-01-02）。rsfare-21 + 合成救済の料金付け修正（2区間合算をやめ連結経路を会社別に1本価格付け、2027-01-02）。rsfare-19 + fix3回帰修正3系統統合（A無回答時中継合成救済・B候補収集枠/重複内部leg ban/救済置換主スロット厳密化・C救済leg比較/detour_compare制限/leg_unionラウンドロビン80/ETC専用選択統一/P3許容、compose heavy予算超過再探索はB/C統一）。フラグはmanifestにも記録
 
 fn parse_args(args: &[String]) -> (Vec<String>, HashMap<String, String>, HashSet<String>) {
     let mut positional = Vec::new();
@@ -183,6 +183,10 @@ fn is_complete(out_dir: &Path, row: Option<&serde_json::Value>, data_version: &s
     if row.get("flags").and_then(|v| v.as_str()) != Some(flags::flags().summary().as_str()) {
         return false;
     }
+    // 合成救済オプションが違う結果も再利用しない
+    if row.get("synthOpts").and_then(|v| v.as_str()) != Some(synth_opts_summary().as_str()) {
+        return false;
+    }
     let file = row
         .get("file")
         .and_then(|v| v.as_str())
@@ -317,7 +321,30 @@ fn resolve_dest_range(
     Ok((0, node_count))
 }
 
+
+/// 合成救済の計算量対策オプション（fare.rs の環境変数へ反映）。
+/// --synth-gate-file <path> / --synth-timeout-ms <ms> /
+/// --synth-class-common on|off / --synth-timeout-log <path>
+fn apply_synth_opts(opts: &HashMap<String, String>) {
+    if let Some(v) = opts.get("synth-gate-file") {
+        std::env::set_var("RSFARE_SYNTH_GATE_FILE", v);
+    }
+    if let Some(v) = opts.get("synth-timeout-ms") {
+        std::env::set_var("RSFARE_SYNTH_TIMEOUT_MS", v);
+    }
+    if let Some(v) = opts.get("synth-class-common") {
+        std::env::set_var("RSFARE_SYNTH_CLASS_COMMON", v);
+    }
+    if let Some(v) = opts.get("synth-stage2-reverse-only") {
+        std::env::set_var("RSFARE_SYNTH_STAGE2_REVERSE_ONLY", v);
+    }
+    if let Some(v) = opts.get("synth-timeout-log") {
+        std::env::set_var("RSFARE_SYNTH_TIMEOUT_LOG", v);
+    }
+}
+
 fn cmd_precompute(opts: &HashMap<String, String>) -> i32 {
+    apply_synth_opts(opts);
     let data_dir = PathBuf::from(opts.get("data-dir").cloned().unwrap_or_else(|| "data".into()));
     let out_dir = PathBuf::from(
         opts.get("out-dir")
@@ -572,6 +599,7 @@ fn cmd_precompute(opts: &HashMap<String, String>) -> i32 {
                     "dataVersion": data_version,
                     "engineVersion": ENGINE_VERSION,
                     "flags": flags::flags().summary(),
+                    "synthOpts": synth_opts_summary(),
                     "finishedAt": chrono_now_iso(),
                 });
                 if partial {
@@ -624,6 +652,7 @@ fn cmd_precompute(opts: &HashMap<String, String>) -> i32 {
         "--- summary --- wall={:.1}s",
         run_start.elapsed().as_secs_f64()
     );
+    eprintln!("{}", synth_stats_summary());
     exit
 }
 
@@ -750,6 +779,7 @@ fn cmd_merge_shards(opts: &HashMap<String, String>, cli_flags: &HashSet<String>)
     let mut origin_ids: HashMap<usize, String> = HashMap::new();
     let mut global_flags: Option<String> = None;
     let mut global_engine: Option<String> = None;
+    let mut global_synth_opts: Option<String> = None;
     for dir in &in_dirs {
         let manifest = read_manifests(dir);
         if manifest.is_empty() {
@@ -800,6 +830,19 @@ fn cmd_merge_shards(opts: &HashMap<String, String>, cli_flags: &HashSet<String>)
                 None => global_engine = Some(row_engine),
                 Some(e) if *e != row_engine => {
                     eprintln!("engineVersion が混在している: {origin_id} {row_engine} != {e}");
+                    return 2;
+                }
+                _ => {}
+            }
+            let row_synth_opts = row
+                .get("synthOpts")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            match &global_synth_opts {
+                None => global_synth_opts = Some(row_synth_opts),
+                Some(o) if *o != row_synth_opts => {
+                    eprintln!("synthOpts が混在している: {origin_id} {row_synth_opts} != {o}");
                     return 2;
                 }
                 _ => {}
@@ -982,6 +1025,7 @@ fn cmd_merge_shards(opts: &HashMap<String, String>, cli_flags: &HashSet<String>)
             "dataVersion": meta_dv,
             "engineVersion": global_engine.clone().unwrap_or_default(),
             "flags": global_flags.clone().unwrap_or_default(),
+            "synthOpts": global_synth_opts.clone().unwrap_or_default(),
             "finishedAt": chrono_now_iso(),
             "mergedFromParts": parts.len(),
         });
@@ -1338,6 +1382,7 @@ fn fare_result_json(result: &FareResult) -> serde_json::Value {
 /// fare コマンドと同じ ok/source/fares/distance_km/passed/
 /// breakdown（無回答は ok:false と reason）を含む。
 fn cmd_fare_batch(opts: &HashMap<String, String>) -> i32 {
+    apply_synth_opts(opts);
     let data_dir = PathBuf::from(opts.get("data-dir").cloned().unwrap_or_else(|| "data".into()));
     let input = match opts.get("input") {
         Some(v) => v.clone(),
@@ -1416,7 +1461,22 @@ fn cmd_fare_batch(opts: &HashMap<String, String>) -> i32 {
         queries.len(),
         flags::flags().summary()
     );
+    // 同一ODの車種違いは同じワーカーで連続計算する。車種共通化
+    // （合成救済の中継点共有）と部分区間キャッシュの局所性を
+    // 上げるため。出力順は入力順のまま。
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut group_index: HashMap<(String, String), usize> = HashMap::new();
+    for (idx, (from, to, _)) in queries.iter().enumerate() {
+        match group_index.get(&(from.clone(), to.clone())) {
+            Some(&gi) => groups[gi].push(idx),
+            None => {
+                group_index.insert((from.clone(), to.clone()), groups.len());
+                groups.push(vec![idx]);
+            }
+        }
+    }
     let queries = Arc::new(queries);
+    let groups = Arc::new(groups);
     let next = Arc::new(AtomicUsize::new(0));
     let results: Arc<std::sync::Mutex<Vec<Option<String>>>> =
         Arc::new(std::sync::Mutex::new(vec![None; queries.len()]));
@@ -1425,20 +1485,23 @@ fn cmd_fare_batch(opts: &HashMap<String, String>) -> i32 {
     for _ in 0..parallel {
         let store = Arc::clone(&store);
         let queries = Arc::clone(&queries);
+        let groups = Arc::clone(&groups);
         let next = Arc::clone(&next);
         let results = Arc::clone(&results);
         handles.push(std::thread::spawn(move || loop {
-            let idx = next.fetch_add(1, Ordering::SeqCst);
-            if idx >= queries.len() {
+            let gi = next.fetch_add(1, Ordering::SeqCst);
+            if gi >= groups.len() {
                 break;
             }
-            let (from, to, vc) = &queries[idx];
-            let result = get_fare(&store, store.graph.as_ref(), from, to, *vc);
-            let mut row = fare_result_json(&result);
-            row["from"] = serde_json::json!(from);
-            row["to"] = serde_json::json!(to);
-            row["class"] = serde_json::json!(vc.name());
-            results.lock().unwrap()[idx] = Some(row.to_string());
+            for &idx in &groups[gi] {
+                let (from, to, vc) = &queries[idx];
+                let result = get_fare(&store, store.graph.as_ref(), from, to, *vc);
+                let mut row = fare_result_json(&result);
+                row["from"] = serde_json::json!(from);
+                row["to"] = serde_json::json!(to);
+                row["class"] = serde_json::json!(vc.name());
+                results.lock().unwrap()[idx] = Some(row.to_string());
+            }
         }));
     }
     for h in handles {
@@ -1467,6 +1530,7 @@ fn cmd_fare_batch(opts: &HashMap<String, String>) -> i32 {
         queries.len(),
         t0.elapsed().as_secs_f64()
     );
+    eprintln!("{}", synth_stats_summary());
     0
 }
 

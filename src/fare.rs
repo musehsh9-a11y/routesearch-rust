@@ -157,6 +157,12 @@ fn debug_leg(a: &str, b: &str) -> bool {
 fn leg_candidate_better(new: &FareSet, new_dist: f64, best: &FareSet, best_dist: f64) -> bool {
     if etc_priority() {
         fare_key(new, new_dist) < fare_key(best, best_dist)
+    } else if normal_pool_fix() && ETC_ONLY_SELECT.with(|c| c.get()) {
+        // ETC専用端点ODでは通常枠が最終回答で抑制されるため、
+        // leg候補もETCで比べる（fare_key_selectと同一基準）。
+        // 通常料金だけで選ぶと、通常は安いがETCが高い候補が
+        // ETC値上げだけを残す型が出る（千葉東金着のetc_only型）。
+        fare_key_select(new, new_dist) < fare_key_select(best, best_dist)
     } else {
         new.normal.unwrap() < best.normal.unwrap()
     }
@@ -1145,6 +1151,10 @@ pub struct LegResult {
     /// 端点判定と中間折り返し検出に使う。fill_leg_signs で埋める）
     pub entry_sign: Option<i64>,
     pub exit_sign: Option<i64>,
+    /// 方向違反回避の禁止辺・制限準拠最短路で生成した救済候補か。
+    /// 直接OD legでは合成・チェーン段の候補と比較してから採用する
+    /// （救済候補が通常段を押しのけて値上げ・無回答化する型の防止）。
+    pub rescue: bool,
 }
 
 /// 方向判定（FIX69 代替経路フォールバックを 2026-12-27 に改訂）。
@@ -3235,6 +3245,7 @@ fn compliant_shortest_leg(
         steps,
         entry_sign: None,
         exit_sign: None,
+        rescue: true,
     })
 }
 
@@ -3525,6 +3536,7 @@ fn leg_fare_uncached(
             steps: Vec::new(),
             entry_sign: None,
             exit_sign: None,
+            rescue: false,
         });
     }
     if let Some(pair) = store.pairs.get(a, b, vc) {
@@ -3580,6 +3592,7 @@ fn leg_fare_uncached(
                     steps,
                     entry_sign: None,
                     exit_sign: None,
+                rescue: false,
                 });
             }
         }
@@ -3665,6 +3678,8 @@ fn leg_fare_uncached(
     // 現行基準で選ぶ。外す条件は TS 参照。
     // priced: (fares, cand, gate_dir_ok)
     let mut priced: Vec<(FareSet, CandidatePath, bool)> = Vec::new();
+    // 制限準拠最短路で生成した候補の経路（救済候補として印を付ける）
+    let mut compliant_path: Option<Vec<String>> = None;
     let mut best: Option<(FareSet, CandidatePath)> = None;
     let mut saw_dir_invalid = false;
     let select_best = |priced: &[(FareSet, CandidatePath, bool)]| -> Option<(FareSet, CandidatePath)> {
@@ -3696,7 +3711,9 @@ fn leg_fare_uncached(
             // ETCが null で追加候補にETCがある場合も厳密な改善）、
             // 通常優先時（旧意味論）は通常料金。守るスロットは
             // 第一基準以外の3スロット。
-            let (primary_old, primary_new, guarded) = if etc_priority() {
+            let (primary_old, primary_new, guarded) = if etc_priority()
+                || (normal_pool_fix() && ETC_ONLY_SELECT.with(|c| c.get()))
+            {
                 (
                     ob.0.etc,
                     p.0.etc,
@@ -3725,11 +3742,20 @@ fn leg_fare_uncached(
             if !primary_strictly_cheaper {
                 return false;
             }
+            // 他スロットの増加は、第一基準の改善額以内なら許容する。
+            // 深夜枠+10円で通常-300円の候補を弾くような、改善より
+            // 小さい他枠悪化による候補消失を防ぐ（null化は従来どおり
+            // 不可。第一基準がnull→有値の場合は改善額が定まらない
+            // ため従来どおり増加不可）。
+            let improvement = match (primary_old, primary_new) {
+                (Some(o), Some(n)) => o - n,
+                _ => 0.0,
+            };
             for (ov, nv) in guarded {
                 if let Some(ov) = ov {
                     match nv {
                         None => return false,
-                        Some(nv) if nv > ov => return false,
+                        Some(nv) if nv > ov + improvement => return false,
                         _ => {}
                     }
                 }
@@ -3911,6 +3937,9 @@ fn leg_fare_uncached(
                         && sp_dist - straight >= 50.0
                         && revived_by_weakscan(store, Some(graph), a, b, &sp.1, Some(vc));
                     if !guard_doomed && dir_ok_path(&sp.1) {
+                        if use_compliant {
+                            compliant_path = Some(sp.1.clone());
+                        }
                         price_candidates(
                             &[(sp.0, sp.1, false)],
                             &mut priced,
@@ -4079,20 +4108,15 @@ fn leg_fare_uncached(
             for p in &priced {
                 seen.insert(p.1.1.join("\0"));
             }
-            let mut extra: Vec<CandidatePath> = Vec::new();
-            let mut push_extra = |cands: Vec<CandidatePath>,
-                                  extra: &mut Vec<CandidatePath>,
-                                  seen: &mut HashSet<String>| {
-                for c in cands {
-                    if extra.len() >= 40 {
-                        break;
-                    }
-                    if !seen.insert(c.1.join("\0")) {
-                        continue;
-                    }
-                    extra.push((graph.path_distance(&c.1), c.1, true));
-                }
-            };
+            // 候補源（禁止辺ごとの再生成・枠拡大）を集め、extra上限
+            // 80件へは源ごとのラウンドロビンで入れる。先着順だと
+            // 禁止辺再生成の近重複候補（遠方の微差）が上限を埋め、
+            // 枠拡大候補（距離15・代理20）が1件も入らず、旧候補が
+            // 消える型が出た（千葉東金着の上限超過型の主成分）。
+            // ラウンドロビンなら各源の先頭候補が必ず入り、多様性が
+            // 保たれる。上限は40→80件（標本で上限内回復が増え、
+            // 160件では追加回復なし。計算コストは報告書参照）。
+            let mut extra_sources: Vec<Vec<CandidatePath>> = Vec::new();
             // fix_chiba_cluster: 禁止辺再生成を枠拡大より先に行い、
             // 優先辺（大宮⇔千葉東JCT 新辺、京葉道西進辺）を必ず含める。
             // 従来は枠拡大で extra 上限40が埋まり、現行最良経路の
@@ -4158,44 +4182,50 @@ fn leg_fare_uncached(
                     }
                 }
                 for key in &banned_keys {
-                    push_extra(
-                        graph.candidate_paths_banned(
-                            a,
-                            b,
-                            5,
-                            2.0,
-                            None,
-                            None,
-                            std::slice::from_ref(key),
-                        ),
-                        &mut extra,
-                        &mut seen,
-                    );
-                    push_extra(
-                        graph.candidate_paths_banned(
-                            a,
-                            b,
-                            10,
-                            1.5,
-                            weights,
-                            Some(&weight_key),
-                            std::slice::from_ref(key),
-                        ),
-                        &mut extra,
-                        &mut seen,
-                    );
+                    extra_sources.push(graph.candidate_paths_banned(
+                        a,
+                        b,
+                        5,
+                        2.0,
+                        None,
+                        None,
+                        std::slice::from_ref(key),
+                    ));
+                    extra_sources.push(graph.candidate_paths_banned(
+                        a,
+                        b,
+                        10,
+                        1.5,
+                        weights,
+                        Some(&weight_key),
+                        std::slice::from_ref(key),
+                    ));
                 }
             }
-            push_extra(
-                graph.candidate_paths(a, b, 15, 2.0, None, None),
-                &mut extra,
-                &mut seen,
-            );
-            push_extra(
+            extra_sources.push(graph.candidate_paths(a, b, 15, 2.0, None, None));
+            extra_sources.push(
                 graph.candidate_paths(a, b, 20, 1.5, weights, Some(&weight_key)),
-                &mut extra,
-                &mut seen,
             );
+            let mut extra: Vec<CandidatePath> = Vec::new();
+            let mut round = 0usize;
+            while extra.len() < 80 {
+                let mut progressed = false;
+                for src in &extra_sources {
+                    if extra.len() >= 80 {
+                        break;
+                    }
+                    if let Some(c) = src.get(round) {
+                        progressed = true;
+                        if seen.insert(c.1.join("\0")) {
+                            extra.push((graph.path_distance(&c.1), c.1.clone(), true));
+                        }
+                    }
+                }
+                if !progressed {
+                    break;
+                }
+                round += 1;
+            }
             if !extra.is_empty() {
                 price_candidates(&extra, &mut priced, &mut best, &mut saw_dir_invalid);
             }
@@ -4256,6 +4286,7 @@ fn leg_fare_uncached(
         steps: graph.path_steps(&cand.1),
         entry_sign: None,
         exit_sign: None,
+        rescue: compliant_path.as_ref().map(|cp| cp == &cand.1).unwrap_or(false),
     })
 }
 
@@ -4315,6 +4346,7 @@ fn kv_only_leg(
             steps: Vec::new(),
             entry_sign: None,
             exit_sign: None,
+            rescue: false,
         });
     }
     let pair = store.pairs.get(a, b, vc)?;
@@ -4333,6 +4365,7 @@ fn kv_only_leg(
         steps: Vec::new(),
         entry_sign: None,
         exit_sign: None,
+        rescue: false,
     };
     fill_leg_signs(store, graph, &mut leg, a, b);
     Some(leg)
@@ -4564,12 +4597,18 @@ fn compose_across_regions_cmp(
         };
         let mut heavy =
             compose_run(store, graph, from, to, vc, mode, true, &mut heavy_budget, false, fallback, leg_caches, compare_dist);
-        if light.is_none()
-            && heavy.is_none()
-            && (heavy_budget.pops > heavy_budget.max_pops
-                || heavy_budget.evals > heavy_budget.max_evals)
+        // 予算超過で打ち切られた heavy 探索は不完全であり、見つかった
+        // 候補が最安とは限らない。担当B（小牧発型: pops 49/48 で
+        // 中央道候補に届かなかった）と担当C（鳴門着型: 予算48超過で
+        // 瀬戸大橋経由候補に届かなかった）が同じ箇所を別条件で直して
+        // いたため統合した: pops/evals どちらかの超過で、予算を
+        // max(128, 元予算の4倍) にして再探索し、候補同士を比較して
+        // 選ぶ。従来の light/heavy とも無回答の場合の予算128再探索も
+        // これに含まれる。
+        if heavy_budget.pops > heavy_budget.max_pops
+            || heavy_budget.evals > heavy_budget.max_evals
         {
-            heavy = compose_run(
+            let retry = compose_run(
                 store,
                 graph,
                 from,
@@ -4579,15 +4618,25 @@ fn compose_across_regions_cmp(
                 true,
                 &mut Budget {
                     evals: 0,
-                    max_evals: 128,
+                    max_evals: (heavy_budget.max_evals * 4).max(128),
                     pops: 0,
-                    max_pops: 128,
+                    max_pops: (heavy_budget.max_pops * 4).max(128),
                 },
                 false,
                 fallback,
                 leg_caches,
                 compare_dist,
             );
+            heavy = match (heavy, retry) {
+                (Some(h), Some(r)) => {
+                    if fare_key_select(&r.fares, r.dist) < fare_key_select(&h.fares, h.dist) {
+                        Some(r)
+                    } else {
+                        Some(h)
+                    }
+                }
+                (h, r) => h.or(r),
+            };
         }
         // 物理検査: 違反候補は採用せず、もう一方/後段に回す。
         let light = light.filter(|c| physical_ok(graph, &c.path));
@@ -4672,7 +4721,7 @@ fn compose_across_regions_cmp(
         return run_mode(ComposeMode::Etc, &mut leg_caches);
     }
     if crate::flags::flags().leg_union {
-        if let Some((_, leg_normal)) = compare_dist {
+        if let Some((leg_dist, leg_normal)) = compare_dist {
             // leg_union + P5比較: 大回り脱出が目的のため、グラフ解
             // より通常料金が安いモード候補の中で最短距離を選ぶ。
             // 通常最安の東回り合成（千葉東→東京193.9km/6,550円）が
@@ -4686,25 +4735,80 @@ fn compose_across_regions_cmp(
             let mut cands: Vec<CompResult> = Vec::new();
             if let Some(c) = normal_c { cands.push(c); }
             if let Some(c) = etc_c { cands.push(c); }
+            // 最短距離の優先は通常料金が最安候補の1.3倍以内の
+            // 候補に限る。通常優先の原則下で、距離が僅かに短い
+            // 代わりに通常料金が倍増する候補（アクアラインETC
+            // モード候補等）を選んではならない（茅ヶ崎西→中野
+            // 特大: 通常9,560円/109.3kmに対し19,370円/105.4kmを
+            // 選んだ型。千葉東→東京のアクアライン合成8,210円は
+            // 最安6,550円の1.26倍で帯内）。
+            // ETC専用端点ODでは通常枠が抑制されるため、最短優先
+            // ではなくETC最安で選ぶ（通常料金の帯で判定すると、
+            // 通常は高いがETCは安いアクアライン候補が帯外になり
+            // 湾岸大回りが残る。ETCの帯で最短を選んでも、ETCが
+            // 帯内の大回り候補が残る型が出た）。
+            if normal_pool_fix() && ETC_ONLY_SELECT.with(|c| c.get()) {
+                // 採用条件（通常・距離とも leg より小さい）を満たす
+                // 候補の中でETC最安を選ぶ。満たさない候補を選ぶと
+                // 採用されず、大回り leg がそのまま残る。
+                let mut best: Option<CompResult> = None;
+                for c in cands.into_iter().filter(|c| {
+                    c.fares.normal.map(|n| n < leg_normal).unwrap_or(false)
+                        && c.dist < leg_dist
+                }) {
+                    let better = match &best {
+                        None => true,
+                        Some(b) => {
+                            fare_key_select(&c.fares, c.dist)
+                                < fare_key_select(&b.fares, b.dist)
+                        }
+                    };
+                    if better {
+                        best = Some(c);
+                    }
+                }
+                return best;
+            }
+            let primary = |c: &CompResult| c.fares.normal;
+            let leg_primary = leg_normal;
+            let cheapest_eligible = cands
+                .iter()
+                .filter_map(|c| primary(c))
+                .filter(|n| *n < leg_primary)
+                .fold(f64::INFINITY, f64::min);
             let eligible: Vec<&CompResult> = cands
                 .iter()
-                .filter(|c| c.fares.normal.map(|n| n < leg_normal).unwrap_or(false))
+                .filter(|c| {
+                    primary(c)
+                        .map(|n| n < leg_primary && n <= cheapest_eligible * 1.3)
+                        .unwrap_or(false)
+                })
                 .collect();
-            if !eligible.is_empty() {
-                let best_dist = eligible
-                    .iter()
-                    .map(|c| c.dist)
-                    .fold(f64::INFINITY, f64::min);
+            // 最短優先は、最安候補より距離が1割以上短い場合に限る
+            // （千葉東→東京: 193.9km→133.1km。数km短い代わりに
+            // 通常料金が上がる候補で通常優先を崩さない）。
+            let cheapest_dist = cands
+                .iter()
+                .filter(|c| primary(c).map(|n| n == cheapest_eligible).unwrap_or(false))
+                .map(|c| c.dist)
+                .fold(f64::INFINITY, f64::min);
+            let best_dist = eligible
+                .iter()
+                .map(|c| c.dist)
+                .fold(f64::INFINITY, f64::min);
+            if !eligible.is_empty() && best_dist <= cheapest_dist * 0.9 {
                 // 最短候補を所有権ごと取り出す（同距離は通常安い方）。
                 let mut best: Option<CompResult> = None;
                 for c in cands {
-                    if c.fares.normal.map(|n| n < leg_normal).unwrap_or(false)
+                    if primary(&c)
+                        .map(|n| n < leg_primary && n <= cheapest_eligible * 1.3)
+                        .unwrap_or(false)
                         && (c.dist - best_dist).abs() < 1e-9
                     {
                         let better = match &best {
                             None => true,
-                            Some(b) => c.fares.normal.unwrap_or(f64::INFINITY)
-                                < b.fares.normal.unwrap_or(f64::INFINITY),
+                            Some(b) => primary(&c).unwrap_or(f64::INFINITY)
+                                < primary(b).unwrap_or(f64::INFINITY),
                         };
                         if better {
                             best = Some(c);
@@ -5073,6 +5177,7 @@ fn compose_run(
                         steps: Vec::new(),
                         entry_sign: None,
                         exit_sign: None,
+                        rescue: false,
                     }),
                     from: u.to_string(),
                     to: v.to_string(),
@@ -5113,6 +5218,7 @@ fn compose_run(
                         steps: Vec::new(),
                         entry_sign: None,
                         exit_sign: None,
+                        rescue: false,
                     }),
                     from: u.to_string(),
                     to: v.to_string(),
@@ -5182,6 +5288,7 @@ fn compose_run(
                         steps: Vec::new(),
                         entry_sign: None,
                         exit_sign: None,
+                        rescue: false,
                     }),
                     from: u.to_string(),
                     to: v.to_string(),
@@ -5210,6 +5317,7 @@ fn compose_run(
                     steps: Vec::new(),
                     entry_sign: None,
                     exit_sign: None,
+                rescue: false,
                 }),
                 from: u.to_string(),
                 to: v.to_string(),
@@ -5957,7 +6065,7 @@ fn kv_chain_run(
             return result;
         }
         // rescue_compare: 初期候補が通っても即採用せず、最終 leg
-        // 開始遷移を禁止して次善候補を集める（上限6回不変）。
+        // 開始遷移を禁止して次善候補を集める（相異なる採用候補6件・総再試行12回）。
         // 通常段回答より安い救済候補は、初期候補の次善として
         // 現れる型（いよ小松発群等）があるため。初期候補自体も
         // 収集対象に含め、最安を選ぶ。最初 leg の禁止も試したが、
@@ -5974,12 +6082,23 @@ fn kv_chain_run(
     }
     // FIX69: 圧縮段（ガードB'・leg 価格付け・端点方向・物理検査）で
     // 落ちた場合は、落ちた遷移を禁止して次善経路で再試行する
-    // （最大6回）。再試行の探索は宛先依存（出口方向フィルタ）の
-    // ためキャッシュ木を使わず都度探索する。6回使い切ったら
-    // 救済なしとして無回答に倒す（違反経路では答えない）。
+    // （相異なる採用候補6件・総再試行12回）。再試行の探索は宛先依存
+    // （出口方向フィルタ）のためキャッシュ木を使わず都度探索する。
+    // 枠を使い切ったら救済なしとして無回答に倒す（違反経路では答えない）。
     let mut banned: HashSet<String> = HashSet::new();
     let mut ban_edge = ban_edge;
-    for _ in 0..6 {
+    // 候補収集の枠は「相異なる採用候補6件」で数える。却下・重複の
+    // 再試行は枠を消費しない（北九州着型: 却下6回で枠を使い切り、
+    // 7回目の旧候補に届かなかった）。総再試行は12回で打ち切る。
+    let mut distinct_accepted = if best_rescue.is_some() { 1usize } else { 0usize };
+    let mut seen_sigs: HashSet<(Option<i64>, Option<i64>, i64)> = HashSet::new();
+    if let Some(r) = &best_rescue {
+        seen_sigs.insert((r.fares.normal.map(|v| v as i64), r.fares.etc.map(|v| v as i64), (r.dist * 10.0) as i64));
+    }
+    for _iter in 0..12 {
+        if pool_fix && distinct_accepted >= 6 {
+            break;
+        }
         let edge = match ban_edge {
             Some(e) if !banned.contains(&e) => e,
             _ => break,
@@ -6026,10 +6145,41 @@ fn kv_chain_run(
                 return result;
             }
             let cand = result.unwrap();
+            // 重複候補（同一料金・距離の再表現）は枠を消費しない。
+            // その最終leg banは宛先接近を共有する別候補まで潰すため
+            // （KINKI-10着型: 重複の kv:KINKI-11>KINKI-10 ban で旧候補が
+            // 到達不能になった）、代わりに内部の分割legを全てbanして
+            // leg分解の異なる表現（1 leg価格付け等）を強制する。
+            let sig = (cand.fares.normal.map(|v| v as i64), cand.fares.etc.map(|v| v as i64), (cand.dist * 10.0) as i64);
+            let is_new_sig = seen_sigs.insert(sig);
+            if is_new_sig {
+                distinct_accepted += 1;
+            }
             let better = match &best_rescue {
                 None => true,
                 Some(b) => fare_key_select(&cand.fares, cand.dist) < fare_key_select(&b.fares, b.dist),
             };
+            if !is_new_sig {
+                let mut internal_bans: Vec<String> = Vec::new();
+                for leg in cand.legs.iter().take(cand.legs.len().saturating_sub(1)) {
+                    if leg.leg.path.len() == 2 && !leg.portal && leg.flat_net.is_none() {
+                        let b = format!("kv:{}>{}", leg.from, leg.to);
+                        if !banned.contains(&b) {
+                            internal_bans.push(b);
+                        }
+                    }
+                }
+                if !internal_bans.is_empty() {
+                    if better {
+                        best_rescue = Some(cand);
+                    }
+                    ban_edge = Some(internal_bans[0].clone());
+                    for b in internal_bans.into_iter().skip(1) {
+                        banned.insert(b);
+                    }
+                    continue;
+                }
+            }
             if better {
                 best_rescue = Some(cand);
             }
@@ -7368,6 +7518,7 @@ fn kv_price_path(
                             steps: run_steps,
                             entry_sign: None,
                             exit_sign: None,
+                        rescue: false,
                         }));
                     }
                 }
@@ -7413,6 +7564,7 @@ fn kv_price_path(
                         steps: Vec::new(),
                         entry_sign: None,
                         exit_sign: None,
+                        rescue: false,
                     }),
                     from: a.clone(),
                     to: b.clone(),
@@ -7461,6 +7613,7 @@ fn kv_price_path(
                         steps: Vec::new(),
                         entry_sign: None,
                         exit_sign: None,
+                        rescue: false,
                     }),
                     from: a,
                     to: b,
@@ -7502,6 +7655,7 @@ fn kv_price_path(
                         steps: Vec::new(),
                         entry_sign: None,
                         exit_sign: None,
+                        rescue: false,
                     }),
                     from: a.clone(),
                     to: nodes_path[j + 1].clone(),
@@ -8535,7 +8689,7 @@ fn get_fare_inner(
     // rescue_compare: 通常段に回答があっても救済段（banned再試行
     // kv_chain）の候補を生成し、通常段回答と fare_key_select で
     // 比較して選ぶ。救済候補が厳密に良い場合のみ置換する。
-    // 再試行上限6回は kv_chain_run 内で不変。published/flat/
+    // 再試行枠（相異なる採用6件・総12回）は kv_chain_run 内。published/flat/
     // gateway/leg の早期回答とは比較しない（通常段回答が対象）。
     let pick_with_rescue = |normal: Option<FareBody>,
                             try_kv_chain: &dyn Fn(bool) -> Option<FareBody>|
@@ -8549,6 +8703,11 @@ fn get_fare_inner(
         match try_kv_chain(true) {
             Some(rescue)
                 if !is_revived_detour(store, graph, from, to, &rescue, Some(vc))
+                    // 救済候補が通常段回答より主スロットで高い場合は、
+                    // 深夜・休日枠の null 回避（slot_null_avoid の帯比較）
+                    // を理由に置換しない（大高発型: 通常7,020円を救済
+                    // 7,960円が帯内 null 数で押しのけた）。
+                    && fare_key(&rescue.fares, 0.0).0 <= fare_key(&normal.fares, 0.0).0
                     && fare_key_select(
                     &rescue.fares,
                     rescue.distance_km.unwrap_or(f64::INFINITY),
@@ -8587,6 +8746,31 @@ fn get_fare_inner(
             // structural_violation は leg 候補段階で同一 fallback で
             // 検査済み（直接 OD leg の全返却経路）のため再検査しない。
             if let Some(normal) = leg.fares.normal.filter(|_| physical_ok(graph, &leg.path)) {
+                // 救済候補（制限準拠最短路）は通常段（合成・チェーン）
+                // の候補と比較してから採用する。救済候補は方向違反
+                // 回避のために生成した次善経路であり、通常段に安い
+                // 合法候補がある場合にそれを押しのけてはならない
+                // （須美江→千葉東特大: 準拠候補1,752.8km/98,210円が
+                // 合成候補1,429.7km/85,030円を押しのけた型）。
+                if leg.rescue {
+                    if let Some(body) = pick_with_rescue(
+                        pick_normal_stages(&try_composition, &try_kv_chain),
+                        &try_kv_chain,
+                    ) {
+                        if fare_key_select(
+                            &body.fares,
+                            body.distance_km.unwrap_or(f64::INFINITY),
+                        ) < fare_key_select(&leg.fares, leg.dist)
+                        {
+                            trace_stage(
+                                "stage_rescue_leg_compare",
+                                Some(&body.fares),
+                                body.distance_km,
+                            );
+                            return FareResult::Ok(body);
+                        }
+                    }
+                }
                 // P5大回り合成比較（detour_compare）: グラフ解が大回り
                 // 発火条件を満たすとき同一成分ポータル合成を評価し、
                 // 通常料金・距離とも厳密に小さく、端点方向が確定OK
@@ -8604,7 +8788,15 @@ fn get_fare_inner(
                         fallback,
                         Some((leg.dist, normal)),
                     ) {
+                        // ETC専用端点ODでは通常枠が抑制されるため、
+                        // 合成候補はETCも leg より安い場合のみ採用する
+                        // （通常だけ安い大回り合成がETC値上げを残す型）。
                         let adopt = comp.fares.normal.map(|n| n < normal).unwrap_or(false)
+                            && (!etc_only
+                                || match (comp.fares.etc, leg.fares.etc) {
+                                    (Some(c), Some(l)) => c < l,
+                                    _ => false,
+                                })
                             && comp.dist < leg.dist
                             && physical_ok(graph, &comp.path)
                             && comp_entry_ok(store, graph, from, to, &comp, vc)
@@ -8870,6 +9062,25 @@ fn get_fare_checked(store: &Store, graph: Option<&Graph>, from: &str, to: &str, 
             }
         }
     }
+    // no_answer_synth_rescue（2027-01-01 fix3無回答化回帰339件）:
+    // 全段無回答の場合に限り、中継ノードXで2区間に分けた合成
+    // （from→X、X→to の既存回答の連結）を試す。候補生成の
+    // 予算・状態剪定で合法経路が落ちる型（大高restricted pair・
+    // endpoint_portal_block・千葉ペア追加で旧候補が消えたOD）
+    // への対処で、既存回答は変えない。採用条件は
+    // no_answer_synth_rescue 内の全体検査（物理・方向・
+    // endpoint blocked hops・距離上限）を参照。
+    if depth == 0
+        && crate::flags::flags().no_answer_rescue
+        && matches!(
+            &base,
+            FareResult::Err(reason) if reason == "no_route_in_graph" || reason == "no_data"
+        )
+    {
+        if let Some(body) = no_answer_synth_rescue(store, graph, from, to, vc) {
+            base = FareResult::Ok(body);
+        }
+    }
     // detour_guard_revived: 弱スキャン連続限定で復活した候補
     // （revived_by_weakscan）に限り、回答距離が直線距離の2倍
     // 以上かつ差50km以上の大回りは無回答にする。基準は
@@ -8944,6 +9155,927 @@ fn get_fare_checked(store: &Store, graph: Option<&Graph>, from: &str, to: &str, 
         }
     }
     base
+}
+
+
+/// 合成救済経路の1本価格付け（2027-01-02 料金の付け方修正）。
+///
+/// 従来は中継点Xで分けた2区間の既存回答料金を合算していたため、
+/// Xが同一料金体系の途中でもターミナルチャージ（150円/回）が
+/// 二重計上され、長距離逓減（100km超25%・200km超30%）が区間
+/// ごとに判定されて喪失し、10円丸めも二重に掛かって、公式通し
+/// 料金より高めに出る構造があった（official_check.md 6.1）。
+///
+/// 修正: 連結経路を1本として、会社別に価格付けする。ただし
+/// 会社境界では分ける。首都高⇔NEXCOは協定上、料金距離が接続部
+/// で区切られ固定額150円が首都高利用1回に課されるため、会社別
+/// 計算・合算が公式の形（同6.2）。他の都市高速（阪神・名古屋・
+/// 福岡・広島等）も料金体系が別であるため会社ごとに分ける。
+/// NEXCO東/中/西相互間で逓減・ターミナルチャージが通算されるか
+/// は公式明文未確認（不明）。既存の料金モデル（composed_route_fare
+/// の算式プール、通常回答全般）はNEXCO3社を通算しており、合成
+/// 経路だけ会社ごとに分けると通常回答と不整合になり、標本では
+/// 値上げ（TOHOKU_CHUO-01→SAKAI_SENBOKU-05 +780円）も出たため、
+/// 既定は既存モデルどおりNEXCO3社を通算し、不明であることは
+/// 報告書で分けて扱う（分離計算は RSFARE_SYNTH_PRICING=
+/// company_separate で測定可能）。同一会社へ再進入する場合は連続区間（ラン）ごと
+/// に分ける（利用1回ごとの固定額という公式構造に合わせる）。
+/// 国道7号ホップ（降りて乗り直し）は従来どおり料金区間の分割。
+///
+/// 経路の passed にはグラフ辺でない跳躍ホップ（都市高速ネット
+/// ワーク内の leg、ポータル間の公表ペア leg 等）が含まれるため、
+/// ランの価格付けはホップの型で分ける:
+///   - グラフ辺ラン: 既存の料金モデル（composed_route_fare:
+///     section atomの公表ペア・定額区間・算式プール。ターミナル
+///     チャージと逓減と丸めはラン内で1回だけ）
+///   - 同一会社内の跳躍ホップ: グラフ最短路で展開でき、展開先も
+///     同一会社内に収まる場合は展開してグラフ辺ランに含める
+///     （中継点Xやポータルで割れた同一会社区間を1本に戻す）。
+///     展開できない跳躍はその区間だけ leg_fare（公表ペア等）で
+///     価格付けする（この部分は会社内でも固定額が別に立つ部分
+///     的な残存で、検証で件数を数える）
+///   - ペア/定額ネットワーク内の跳躍ラン: ネットワーク全体を
+///     leg_fare（公表ペア料金）で1回だけ価格付けする
+///   - 会社を跨ぐ跳躍ホップ: leg_fare で価格付けする
+/// ラン間は sum_split_fare_sets（割引枠のフォールバック規則
+/// 込み）で合算する。価格付けできないランがある場合は None を
+/// 返し、呼び出し側は従来の2区間合算へフォールバックする。
+fn synth_path_fare(
+    store: &Store,
+    graph: Option<&Graph>,
+    path: &[String],
+    vc: VehicleClass,
+) -> Option<FareSet> {
+    let graph = graph?;
+    if path.len() < 2 {
+        return None;
+    }
+    // 測定用スイッチ: legsum（従来合算）/ company_separate
+    // （NEXCO3社も分離）/ 既定は会社別・NEXCO3社通算
+    let mode = std::env::var("RSFARE_SYNTH_PRICING").unwrap_or_default();
+    if mode == "legsum" {
+        return None;
+    }
+    let nexco_pool = mode != "company_separate";
+    let company_key = |company: &str| -> String {
+        if nexco_pool && company.starts_with("NEXCO_") {
+            "NEXCO".to_string()
+        } else {
+            company.to_string()
+        }
+    };
+    let node_company = |id: &str| -> String {
+        let (_, route, company) = node_ref(store, Some(graph), id);
+        if !company.is_empty() {
+            company
+        } else {
+            company_for_route(store, &route, Some(id))
+        }
+    };
+    let leg_span_fare = |a: &str, b: &str| -> Option<FareSet> {
+        if a == b {
+            return Some(FareSet {
+                normal: Some(0.0),
+                etc: Some(0.0),
+                midnight: Some(0.0),
+                holiday: Some(0.0),
+            });
+        }
+        leg_fare(
+            store,
+            Some(graph),
+            a,
+            b,
+            vc,
+            false,
+            false,
+            false,
+            EndpointDir {
+                entry_peer: None,
+                exit_peer: None,
+                etc_only: false,
+            },
+        )
+        .map(|leg| leg.fares)
+    };
+    let mut run_fares: Vec<FareSet> = Vec::new();
+    let mut partial_spans = 0usize;
+    for sub in split_path_at_route7(path) {
+        if sub.len() < 2 {
+            continue;
+        }
+        // ホップごとのランキー。0kmグラフ辺（同一施設リンク等）は
+        // 会社境界を作らないよう前後の priced ホップへ寄せる。
+        let mut keys: Vec<Option<String>> = Vec::with_capacity(sub.len() - 1);
+        for w in sub.windows(2) {
+            let (u, v) = (&w[0], &w[1]);
+            // ポータル遷移（同一施設の双子ノード間）は0円・0kmで、
+            // 料金区間の境界になる（compose の portal leg と同一）。
+            let is_portal = store
+                .statics
+                .portal_adj
+                .get(u)
+                .map(|peers| peers.iter().any(|x| x == v))
+                .unwrap_or(false);
+            if is_portal {
+                keys.push(Some("PORTAL".to_string()));
+                continue;
+            }
+            let hops = graph.path_hops(&[u.clone(), v.clone()]);
+            if let Some(hop) = hops.first() {
+                let km: f64 = hop.segs.iter().map(|s| s.km).sum();
+                if km <= 0.0 {
+                    keys.push(None);
+                    continue;
+                }
+                let company = company_for_route(store, &hop.route, Some(u));
+                if company.is_empty() {
+                    if std::env::var_os("RSFARE_DEBUG_RESCUE").is_some() {
+                        eprintln!("SYNTHPRICE empty company route={} {u}->{v}", hop.route);
+                    }
+                    return None;
+                }
+                keys.push(Some(company_key(&company)));
+                continue;
+            }
+            // 跳躍ホップ: region（G=グラフ成分 / F=定額ネット /
+            // P=ペアネット、compose と同一規則）で分ける。
+            let ru = store.statics.region_of.get(u).cloned();
+            let rv = store.statics.region_of.get(v).cloned();
+            if ru.is_some() && ru == rv {
+                let region = ru.unwrap();
+                if let Some(net) = region.strip_prefix("P:") {
+                    keys.push(Some(format!("NET:{net}")));
+                    continue;
+                }
+                if let Some(net) = region.strip_prefix("F:") {
+                    keys.push(Some(format!("FLAT:{net}")));
+                    continue;
+                }
+            }
+            if let Some(net) = shared_network_id(store, u, v) {
+                keys.push(Some(format!("NET:{net}")));
+            } else {
+                let (cu, cv) = (node_company(u), node_company(v));
+                if !cu.is_empty() && cu == cv {
+                    keys.push(Some(company_key(&cu)));
+                } else {
+                    keys.push(Some(format!("JUMP:{u}>{v}")));
+                }
+            }
+        }
+        let mut last: Option<String> = None;
+        for k in keys.iter_mut() {
+            if k.is_some() {
+                last = k.clone();
+            } else if last.is_some() {
+                *k = last.clone();
+            }
+        }
+        let first = keys.iter().find_map(|k| k.clone());
+        for k in keys.iter_mut() {
+            if k.is_none() {
+                *k = first.clone();
+            }
+        }
+        // 連続する同一キーのホップをランにまとめて価格付けする。
+        let mut start = 0usize;
+        for i in 1..=keys.len() {
+            if i < keys.len() && keys[i] == keys[start] {
+                continue;
+            }
+            let key = keys[start].clone().unwrap_or_default();
+            let run_path = &sub[start..=i];
+            if key == "PORTAL" {
+                // ポータル遷移は0円（ラン境界としてだけ働く）
+                start = i;
+                continue;
+            } else if let Some(net) = key.strip_prefix("FLAT:") {
+                // 定額ネットワークはラン全体で定額1回
+                let fixed = store.meta.fixed.as_ref()?;
+                let flat = fixed.networks.get(net)?;
+                run_fares.push(FareSet {
+                    normal: flat.fares[vc.idx()],
+                    etc: flat.fares[vc.idx()],
+                    midnight: flat.fares_midnight[vc.idx()],
+                    holiday: flat.fares_holiday[vc.idx()],
+                });
+            } else if key.starts_with("NET:") || key.starts_with("JUMP:") {
+                // ペア/定額ネットワーク内のランは公表ペア料金で
+                // 全体を1回だけ価格付けする。全体ペアが無い場合は
+                // ホップごとのペア料金合算へ落とす（部分的残存）。
+                let pair_fare = |a: &str, b: &str| -> Option<FareSet> {
+                    if a == b {
+                        return Some(FareSet {
+                            normal: Some(0.0),
+                            etc: Some(0.0),
+                            midnight: Some(0.0),
+                            holiday: Some(0.0),
+                        });
+                    }
+                    store.pairs.get(a, b, vc).and_then(|pair| {
+                        if pair.n.is_some() || pair.e.is_some() {
+                            Some(FareSet {
+                                normal: pair.n,
+                                etc: pair.e,
+                                midnight: pair.m,
+                                holiday: pair.h,
+                            })
+                        } else {
+                            None
+                        }
+                    })
+                };
+                let whole = pair_fare(&run_path[0], &run_path[run_path.len() - 1])
+                    .or_else(|| leg_span_fare(&run_path[0], &run_path[run_path.len() - 1]));
+                let span_fare = match whole {
+                    Some(f) => Some(f),
+                    None if run_path.len() > 2 => {
+                        let mut parts: Vec<FareSet> = Vec::new();
+                        let mut ok = true;
+                        for w in run_path.windows(2) {
+                            match pair_fare(&w[0], &w[1])
+                                .or_else(|| leg_span_fare(&w[0], &w[1]))
+                            {
+                                Some(f) => parts.push(f),
+                                None => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if ok {
+                            partial_spans += 1;
+                            Some(sum_split_fare_sets(&parts, vc))
+                        } else {
+                            None
+                        }
+                    }
+                    None => None,
+                };
+                if std::env::var_os("RSFARE_DEBUG_RESCUE").is_some() {
+                    eprintln!("SYNTHPRICE run key={key} {}->{} fare={span_fare:?}", run_path[0], run_path[run_path.len()-1]);
+                }
+                run_fares.push(span_fare?);
+            } else {
+                // 会社ラン: 跳躍ホップを同一会社内のグラフ最短路で
+                // 展開し、展開できない跳躍でランを割る。
+                let mut expanded: Vec<String> = vec![run_path[0].clone()];
+                let mut spans: Vec<Vec<String>> = Vec::new();
+                let mut jump_spans: Vec<(String, String)> = Vec::new();
+                for w in run_path.windows(2) {
+                    let (u, v) = (&w[0], &w[1]);
+                    if !graph.path_hops(&[u.clone(), v.clone()]).is_empty() {
+                        expanded.push(v.clone());
+                        continue;
+                    }
+                    let expansion = graph.shortest_path(u, v).and_then(|(_, p)| {
+                        let inner_ok = p[1..p.len() - 1]
+                            .iter()
+                            .all(|n| !sub.contains(n))
+                            && !path_uses_route7(&p)
+                            && graph.path_hops(&p).iter().all(|hop| {
+                                let km: f64 = hop.segs.iter().map(|s| s.km).sum();
+                                km <= 0.0
+                                    || company_key(&company_for_route(
+                                        store,
+                                        &hop.route,
+                                        Some(&hop.from),
+                                    )) == key
+                            });
+                        if inner_ok {
+                            Some(p)
+                        } else {
+                            None
+                        }
+                    });
+                    match expansion {
+                        Some(p) => expanded.extend_from_slice(&p[1..]),
+                        None => {
+                            spans.push(std::mem::replace(
+                                &mut expanded,
+                                vec![v.clone()],
+                            ));
+                            jump_spans.push((u.clone(), v.clone()));
+                        }
+                    }
+                }
+                spans.push(expanded);
+                for (idx, span) in spans.iter().enumerate() {
+                    if span.len() >= 2 {
+                        let steps = graph.path_steps(span);
+                        run_fares.push(composed_route_fare(store, graph, span, &steps, vc));
+                    }
+                    if let Some((a, b)) = jump_spans.get(idx) {
+                        partial_spans += 1;
+                        run_fares.push(leg_span_fare(a, b)?);
+                    }
+                }
+            }
+            start = i;
+        }
+    }
+    if run_fares.is_empty() {
+        return None;
+    }
+    if std::env::var_os("RSFARE_DEBUG_RESCUE").is_some() {
+        eprintln!(
+            "SYNTHPRICE {}->{} runs={} partial_spans={}",
+            path[0],
+            path[path.len() - 1],
+            run_fares.len(),
+            partial_spans
+        );
+    }
+    Some(sum_split_fare_sets(&run_fares, vc))
+}
+
+/// 無回答時の中継合成救済（2027-01-01 fix3無回答化回帰339件）。
+///
+/// 原因の切り分け（代表例）: 合法代替経路は存在し、その部分区間
+/// （例 伊勢湾岸道→NGN-017、NGN-017→知多、知多→遊佐菅里、
+/// 遊佐菅里→遊佐比子、小牧→東大阪北、東大阪北→大東鶴見、
+/// 三瀬→鶴岡西、鶴岡西→松尾横芝）はいずれも単独ODとして回答
+/// できるのに、全体ODでは候補生成（compose/kv_chain の予算・
+/// 単一状態剪定・banned再試行6回）で合法候補に届かず無回答に
+/// なる。フラグ単独OFFでは endpoint_portal_block 以外で回復
+/// せず、banned再試行を60回に広げても代表10件中3件しか回復
+/// せず大回り候補（知多→遊佐比子989km）も出た。
+///
+/// 対処: 全段無回答の場合に限り、楕円（直線from-X + 直線X-to）
+/// 上位20件と両端点近傍各16件の中継ノードXについて from→X / X→to の既存
+/// 回答（depth+1、再帰救済なし）を連結し、全体経路を検査して
+/// 最安を採用する。探索の打ち切りを緩めるだけで通行制約は
+/// 緩めない。採用条件:
+///   - 逆向きODに回答があるか、端点に方向制限があること
+///     （無条件の無回答埋めを防ぐゲート）
+///   - 距離が直線の2.5倍+30km以内、かつ逆向き回答がある場合は
+///     逆向き距離の1.5倍+10km以内（既存 no_answer_rescue と同基準）
+///   - 物理検査OK（再訪・即時Uターン・ns区間・restricted pairなし）
+///   - 入口/出口方向が Violation でなく、経路全体方向違反なし
+///     （規則A/B・折り返し含む）、endpoint blocked hops に触れない
+/// 是正済み無回答（西湘→小田原西、小牧→堀の内/豊山北）は
+/// 連結経路が端点再訪・blocked hops で落ちるため復活しない。
+/// 合成救済の計算量対策（2027-01-02、標本裁定の条件案2〜5）。
+///
+/// - ゲート前倒し: `RSFARE_SYNTH_GATE_FILE`（1行1OD、
+///   `from<TAB>to`）が指定されたら、対象外ODでは合成救済を
+///   一切走らせない（逆向き照会もしない）。対象一覧は fix3
+///   シャードから事前計算する（make_gate_targets.py）。
+/// - 候補削減: `RSFARE_SYNTH_STAGE2_REVERSE_ONLY=on` で第2段
+///   （楕円80・近傍各48）を逆向き回答があるODだけに限る。
+///   既定OFF。常時有効にすると無回答化回帰の回復1件
+///   （遊佐比子→常滑・軽、接続点NGN-059は宛先近傍45位で
+///   第2段でしか届かない）を失うことを標本で確認したため、
+///   全OD投入時に損失と計算量を比べて有効化を判断する。
+/// - キャッシュ共有: 部分区間回答キャッシュを thread-local から
+///   プロセス全体共有へ変えた。ワーカー間で from→X / X→to の
+///   再計算を避ける（同一キーの同時計算は重複しうるが、
+///   ロックを保持して計算しないためデッドロックしない）。
+/// - 車種共通化: `RSFARE_SYNTH_CLASS_COMMON=on` で、合成救済の
+///   中継点選択をOD単位で1回だけ行い、他車種は同じ中継点で
+///   区間回答を取り直して料金だけ車種別に価格付けする。
+///   既定OFF（車種ごとに探索する従来挙動）。無回答は共有せず、
+///   共有中継点で組めない車種は通常探索へ戻る。中継点の最適性は
+///   最初に計算した車種の料金で決まるため、車種間で最適中継点
+///   が割れるODでは料金が従来と変わりうる（標本で測定する）。
+/// - 時間上限: `RSFARE_SYNTH_TIMEOUT_MS`（>0）でOD単位の上限を
+///   設け、超過したら無回答のままにして件数とODを記録する
+///   （`RSFARE_SYNTH_TIMEOUT_LOG` に追記）。判定は候補ごとの
+///   区切りで行うため、部分区間照会1件自体が上限を超えて
+///   走ることは止められない。既定は上限なし。
+/// 統計は synth_stats_summary() で fare-batch / precompute の
+/// 終了時に stderr へ出す。
+#[derive(Default)]
+struct SynthStats {
+    calls: std::sync::atomic::AtomicU64,
+    gate_skipped: std::sync::atomic::AtomicU64,
+    stage2_skipped_no_reverse: std::sync::atomic::AtomicU64,
+    timeouts: std::sync::atomic::AtomicU64,
+    cache_hits: std::sync::atomic::AtomicU64,
+    cache_misses: std::sync::atomic::AtomicU64,
+    common_hits: std::sync::atomic::AtomicU64,
+    common_misses: std::sync::atomic::AtomicU64,
+    elapsed_ms_total: std::sync::atomic::AtomicU64,
+}
+
+static SYNTH_STATS: SynthStats = SynthStats {
+    calls: std::sync::atomic::AtomicU64::new(0),
+    gate_skipped: std::sync::atomic::AtomicU64::new(0),
+    stage2_skipped_no_reverse: std::sync::atomic::AtomicU64::new(0),
+    timeouts: std::sync::atomic::AtomicU64::new(0),
+    cache_hits: std::sync::atomic::AtomicU64::new(0),
+    cache_misses: std::sync::atomic::AtomicU64::new(0),
+    common_hits: std::sync::atomic::AtomicU64::new(0),
+    common_misses: std::sync::atomic::AtomicU64::new(0),
+    elapsed_ms_total: std::sync::atomic::AtomicU64::new(0),
+};
+
+fn synth_stat_add(counter: &std::sync::atomic::AtomicU64, delta: u64) {
+    counter.fetch_add(delta, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn synth_stats_summary() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    format!(
+        "synth_stats calls={} gate_skipped={} stage2_skipped_no_reverse={} timeouts={} cache_hits={} cache_misses={} common_hits={} common_misses={} elapsed_ms_total={}",
+        SYNTH_STATS.calls.load(Relaxed),
+        SYNTH_STATS.gate_skipped.load(Relaxed),
+        SYNTH_STATS.stage2_skipped_no_reverse.load(Relaxed),
+        SYNTH_STATS.timeouts.load(Relaxed),
+        SYNTH_STATS.cache_hits.load(Relaxed),
+        SYNTH_STATS.cache_misses.load(Relaxed),
+        SYNTH_STATS.common_hits.load(Relaxed),
+        SYNTH_STATS.common_misses.load(Relaxed),
+        SYNTH_STATS.elapsed_ms_total.load(Relaxed),
+    )
+}
+
+/// 合成救済オプションの要約（manifest記録・混線防止用）。
+/// ゲートファイルは中身のハッシュではなく件数で表す。
+pub fn synth_opts_summary() -> String {
+    format!(
+        "gate_od={},class_common={},stage2_reverse_only={},timeout_ms={}",
+        synth_gate_set().map(|g| g.len()).unwrap_or(0),
+        synth_class_common() as u8,
+        synth_stage2_reverse_only() as u8,
+        synth_timeout().map(|d| d.as_millis()).unwrap_or(0),
+    )
+}
+
+fn synth_timeout() -> Option<std::time::Duration> {
+    static TIMEOUT: std::sync::OnceLock<Option<std::time::Duration>> =
+        std::sync::OnceLock::new();
+    *TIMEOUT.get_or_init(|| {
+        std::env::var("RSFARE_SYNTH_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|ms| *ms > 0)
+            .map(std::time::Duration::from_millis)
+    })
+}
+
+fn synth_class_common() -> bool {
+    static COMMON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *COMMON.get_or_init(|| {
+        matches!(
+            std::env::var("RSFARE_SYNTH_CLASS_COMMON")
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .as_str(),
+            "on" | "1" | "true"
+        )
+    })
+}
+
+fn synth_stage2_reverse_only() -> bool {
+    static ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ONLY.get_or_init(|| {
+        matches!(
+            std::env::var("RSFARE_SYNTH_STAGE2_REVERSE_ONLY")
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .as_str(),
+            "on" | "1" | "true"
+        )
+    })
+}
+
+fn synth_gate_set() -> Option<&'static HashSet<(String, String)>> {
+    static GATE: std::sync::OnceLock<Option<HashSet<(String, String)>>> =
+        std::sync::OnceLock::new();
+    GATE.get_or_init(|| {
+        let path = std::env::var("RSFARE_SYNTH_GATE_FILE").ok()?;
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+            panic!("RSFARE_SYNTH_GATE_FILE が読めない: {path}: {e}")
+        });
+        let mut set = HashSet::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let mut parts = line.split(|c| c == '\t' || c == ',' || c == ' ');
+            if let (Some(from), Some(to)) = (parts.next(), parts.next()) {
+                set.insert((from.to_string(), to.to_string()));
+            }
+        }
+        eprintln!("synth gate file: {} OD ({path})", set.len());
+        Some(set)
+    })
+    .as_ref()
+}
+
+fn synth_timeout_log(from: &str, to: &str, vc: VehicleClass, elapsed_ms: u128) {
+    static LOG: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> =
+        std::sync::OnceLock::new();
+    let log = LOG.get_or_init(|| {
+        let path = std::env::var("RSFARE_SYNTH_TIMEOUT_LOG").ok()?;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map(std::sync::Mutex::new)
+            .ok()
+    });
+    if let Some(file) = log {
+        use std::io::Write;
+        if let Ok(mut f) = file.lock() {
+            let _ = writeln!(f, "{from}\t{to}\t{}\t{elapsed_ms}", vc.name());
+        }
+    }
+}
+
+/// 部分区間回答のキャッシュ（プロセス全体で共有）。
+/// フラグはプロセス内で確定済みのためキーに含めない。
+/// データ版とグラフIDで分ける。
+fn synth_subcall(
+    store: &Store,
+    graph: Option<&Graph>,
+    a: &str,
+    b: &str,
+    vc: VehicleClass,
+) -> Option<FareBody> {
+    type CacheMap = HashMap<
+        (String, Option<u64>, String, String, u8),
+        Option<FareBody>,
+        crate::types::FxBuildHasher,
+    >;
+    static CACHE: std::sync::OnceLock<std::sync::RwLock<CacheMap>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::RwLock::new(HashMap::default()));
+    let key = (
+        store.meta.data_version.clone(),
+        graph.map(|g| g.graph_id()),
+        a.to_string(),
+        b.to_string(),
+        vc as u8,
+    );
+    if let Ok(map) = cache.read() {
+        if let Some(hit) = map.get(&key) {
+            synth_stat_add(&SYNTH_STATS.cache_hits, 1);
+            return hit.clone();
+        }
+    }
+    synth_stat_add(&SYNTH_STATS.cache_misses, 1);
+    let result = match get_fare_checked(store, graph, a, b, vc, 1) {
+        FareResult::Ok(body) => Some(body),
+        FareResult::Err(_) => None,
+    };
+    if let Ok(mut map) = cache.write() {
+        if map.len() >= 200_000 {
+            map.clear();
+        }
+        map.insert(key, result.clone());
+    }
+    result
+}
+
+/// 車種共通化で共有する中継点の選択結果。
+#[derive(Clone)]
+struct SynthChoice {
+    x: String,
+}
+
+fn synth_common_cache()
+-> &'static std::sync::RwLock<HashMap<(String, Option<u64>, String, String), Option<SynthChoice>, crate::types::FxBuildHasher>>
+{
+    static CACHE: std::sync::OnceLock<
+        std::sync::RwLock<
+            HashMap<
+                (String, Option<u64>, String, String),
+                Option<SynthChoice>,
+                crate::types::FxBuildHasher,
+            >,
+        >,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::RwLock::new(HashMap::default()))
+}
+
+/// 中継点Xで連結した候補を1件組み立て、全体検査を通れば返す。
+/// 料金は2区間合算ではなく連結経路を1本として会社別に
+/// 価格付けする（synth_path_fare、2027-01-02 料金付け修正）。
+/// スロットの有無は従来の合算結果に合わせる。
+fn synth_candidate_body(
+    store: &Store,
+    graph: Option<&Graph>,
+    from: &str,
+    to: &str,
+    x: &str,
+    vc: VehicleClass,
+    leg1: &FareBody,
+    leg2: &FareBody,
+    dist_cap: f64,
+) -> Option<FareBody> {
+    let d1 = leg1.distance_km.unwrap_or(f64::INFINITY);
+    let dist = d1 + leg2.distance_km.unwrap_or(f64::INFINITY);
+    if dist > dist_cap {
+        return None;
+    }
+    let leg_sum = FareSet {
+        normal: sum_nullable(leg1.fares.normal, leg2.fares.normal),
+        etc: sum_nullable(leg1.fares.etc, leg2.fares.etc),
+        midnight: sum_nullable(leg1.fares.midnight, leg2.fares.midnight),
+        holiday: sum_nullable(leg1.fares.holiday, leg2.fares.holiday),
+    };
+    let mut path: Vec<String> = leg1.passed.iter().map(|(id, _)| id.clone()).collect();
+    let leg2_path: Vec<String> = leg2.passed.iter().map(|(id, _)| id.clone()).collect();
+    if leg2_path.first().map(|s| s.as_str()) == Some(x) {
+        path.extend_from_slice(&leg2_path[1..]);
+    } else {
+        path.extend_from_slice(&leg2_path);
+    }
+    let fares = match synth_path_fare(store, graph, &path, vc) {
+        Some(mut f)
+            if (leg_sum.normal.is_none() || f.normal.is_some())
+                && (leg_sum.etc.is_none() || f.etc.is_some())
+                && (leg_sum.midnight.is_none() || f.midnight.is_some())
+                && (leg_sum.holiday.is_none() || f.holiday.is_some()) =>
+        {
+            if leg_sum.normal.is_none() {
+                f.normal = None;
+            }
+            if leg_sum.etc.is_none() {
+                f.etc = None;
+            }
+            if leg_sum.midnight.is_none() {
+                f.midnight = None;
+            }
+            if leg_sum.holiday.is_none() {
+                f.holiday = None;
+            }
+            f
+        }
+        _ => leg_sum,
+    };
+    if fares.normal.is_none() && fares.etc.is_none() {
+        return None;
+    }
+    if path.first().map(|s| s.as_str()) != Some(from)
+        || path.last().map(|s| s.as_str()) != Some(to)
+        || !physical_ok(graph, &path)
+        || endpoint_hops_blocked(store, from, &path, true)
+        || endpoint_hops_blocked(store, to, &path, false)
+        || entry_verdict(store, graph, from, &path, Some(to), Some(vc))
+            == DirVerdict::Violation
+        || exit_verdict(store, graph, to, &path, Some(from), Some(vc))
+            == DirVerdict::Violation
+        || path_direction_violation(store, graph, from, to, &path, true, Some(vc)).is_some()
+    {
+        return None;
+    }
+    if std::env::var_os("RSFARE_DEBUG_RESCUE").is_some() {
+        eprintln!(
+            "SYNTH {from}->{to} via {x} dist={dist} fares={fares:?} legsum={leg_sum:?} path={path:?}"
+        );
+    }
+    let mut breakdown = leg1.breakdown.clone();
+    breakdown.extend(leg2.breakdown.iter().cloned());
+    Some(FareBody {
+        source: "computed",
+        distance_km: Some(js_round(dist * 10.0) / 10.0),
+        fares,
+        breakdown,
+        passed: path
+            .iter()
+            .map(|id| (id.clone(), node_name(store, graph, id)))
+            .collect(),
+    })
+}
+
+/// 車種共通化: 共有された中継点で、この車種の区間回答を取り直して
+/// 料金だけ車種別に組み立てる。ゲートと距離上限は車種ごとに
+/// 再判定する（逆向き照会は共有キャッシュ経由で安い）。
+fn synth_body_from_choice(
+    store: &Store,
+    graph: Option<&Graph>,
+    from: &str,
+    to: &str,
+    vc: VehicleClass,
+    choice: &SynthChoice,
+) -> Option<FareBody> {
+    let reverse_dist = synth_subcall(store, graph, to, from, vc).and_then(|b| b.distance_km);
+    if reverse_dist.is_none() && !endpoint_direction_restricted(store, graph, from, to) {
+        return None;
+    }
+    let straight = straight_dist_km(store, from, to);
+    let mut dist_cap = if straight > 0.0 {
+        straight * 2.5 + 30.0
+    } else {
+        f64::INFINITY
+    };
+    if let Some(rd) = reverse_dist {
+        dist_cap = dist_cap.min(rd * 1.5 + 10.0);
+    }
+    let leg1 = synth_subcall(store, graph, from, &choice.x, vc)?;
+    if leg1.distance_km.unwrap_or(f64::INFINITY) > dist_cap {
+        return None;
+    }
+    let leg2 = synth_subcall(store, graph, &choice.x, to, vc)?;
+    synth_candidate_body(store, graph, from, to, &choice.x, vc, &leg1, &leg2, dist_cap)
+}
+
+fn no_answer_synth_rescue(
+    store: &Store,
+    graph: Option<&Graph>,
+    from: &str,
+    to: &str,
+    vc: VehicleClass,
+) -> Option<FareBody> {
+    let t0 = std::time::Instant::now();
+    synth_stat_add(&SYNTH_STATS.calls, 1);
+    // ゲート前倒し: 対象一覧があれば対象外では一切走らせない。
+    if let Some(gate) = synth_gate_set() {
+        if !gate.contains(&(from.to_string(), to.to_string())) {
+            synth_stat_add(&SYNTH_STATS.gate_skipped, 1);
+            synth_stat_add(
+                &SYNTH_STATS.elapsed_ms_total,
+                t0.elapsed().as_millis() as u64,
+            );
+            return None;
+        }
+    }
+    let common_key = (
+        store.meta.data_version.clone(),
+        graph.map(|g| g.graph_id()),
+        from.to_string(),
+        to.to_string(),
+    );
+    if synth_class_common() {
+        let cached = synth_common_cache()
+            .read()
+            .ok()
+            .and_then(|map| map.get(&common_key).cloned());
+        // 無回答（None）は共有しない。車種で区間回答の有無が割れる
+        // ため、最初に計算した車種の無回答を他車種へ伝播させると
+        // 回答を失う（標本で21件確認）。共有するのは採用中継点のみ。
+        if let Some(Some(choice)) = cached {
+            if let Some(body) = synth_body_from_choice(store, graph, from, to, vc, &choice) {
+                synth_stat_add(&SYNTH_STATS.common_hits, 1);
+                synth_stat_add(
+                    &SYNTH_STATS.elapsed_ms_total,
+                    t0.elapsed().as_millis() as u64,
+                );
+                return Some(body);
+            }
+            // 共有中継点でこの車種の回答が組めない場合は通常探索へ戻る。
+        }
+        synth_stat_add(&SYNTH_STATS.common_misses, 1);
+    }
+    let (result, choice, timed_out) = synth_search(store, graph, from, to, vc, t0);
+    if synth_class_common() && !timed_out && choice.is_some() {
+        if let Ok(mut map) = synth_common_cache().write() {
+            if map.len() >= 200_000 {
+                map.clear();
+            }
+            map.insert(common_key, choice);
+        }
+    }
+    synth_stat_add(
+        &SYNTH_STATS.elapsed_ms_total,
+        t0.elapsed().as_millis() as u64,
+    );
+    result
+}
+
+/// 中継候補の探索本体。戻り値は (回答, 採用中継点, 時間超過か)。
+fn synth_search(
+    store: &Store,
+    graph: Option<&Graph>,
+    from: &str,
+    to: &str,
+    vc: VehicleClass,
+    t0: std::time::Instant,
+) -> (Option<FareBody>, Option<SynthChoice>, bool) {
+    let deadline = synth_timeout().map(|d| t0 + d);
+    let timed_out = |deadline: Option<std::time::Instant>| -> bool {
+        deadline.map(|d| std::time::Instant::now() >= d).unwrap_or(false)
+    };
+    let reverse_dist = synth_subcall(store, graph, to, from, vc).and_then(|b| b.distance_km);
+    if reverse_dist.is_none() && !endpoint_direction_restricted(store, graph, from, to) {
+        return (None, None, false);
+    }
+    let straight = straight_dist_km(store, from, to);
+    let mut dist_cap = if straight > 0.0 {
+        straight * 2.5 + 30.0
+    } else {
+        f64::INFINITY
+    };
+    if let Some(rd) = reverse_dist {
+        dist_cap = dist_cap.min(rd * 1.5 + 10.0);
+    }
+    // 中継候補: 楕円上位だけでなく端点近傍も入れる。合法経路の
+    // 接続点（知多→遊佐比子の遊佐菅里、三瀬→千葉の鶴岡西等）は
+    // 宛先/起点のすぐ近くにあり、楕円順位だけでは上位48件に
+    // 入らない（直線沿いのノードで埋まる）ため。
+    let mut scored: Vec<(f64, f64, f64, String)> = store
+        .meta
+        .nodes
+        .iter()
+        .map(|n| n.id.clone())
+        .filter(|x| x != from && x != to)
+        .filter_map(|x| {
+            let d_from = straight_dist_km(store, from, &x);
+            let d_to = straight_dist_km(store, &x, to);
+            let ellipse = d_from + d_to;
+            if straight > 0.0 && ellipse > straight * 1.8 + 40.0 {
+                None
+            } else {
+                Some((ellipse, d_from, d_to, x))
+            }
+        })
+        .collect();
+    // 第1段（楕円20・近傍各16）で候補が見つからなければ第2段
+    // （楕円80・近傍各48、試行済み除外）まで広げる。合法接続点が
+    // 順位で落ちる型があるため（東海→大府東海/東浦知多/半田中央
+    // と遊佐比子→常滑の接続点NGN-059呼続は楕円23位・近傍18〜45位
+    // で第1段に入らず、409件中13件が未回復だった）。
+    // 候補削減（2027-01-02）: RSFARE_SYNTH_STAGE2_REVERSE_ONLY=on
+    // の場合のみ、第2段は逆向き回答があるODだけに限る。
+    let mut best: Option<FareBody> = None;
+    let mut best_x: Option<String> = None;
+    let mut tried: Vec<String> = Vec::new();
+    for (stage, (ellipse_take, near_take)) in [(20usize, 16usize), (80, 48)].iter().enumerate() {
+        if stage == 1 && reverse_dist.is_none() && synth_stage2_reverse_only() {
+            synth_stat_add(&SYNTH_STATS.stage2_skipped_no_reverse, 1);
+            break;
+        }
+        let mut xs: Vec<(f64, String)> = Vec::new();
+        for key_idx in 0..3 {
+            scored.sort_by(|a, b| {
+                let (ka, kb) = match key_idx {
+                    0 => (a.0, b.0),
+                    1 => (a.1, b.1),
+                    _ => (a.2, b.2),
+                };
+                ka.partial_cmp(&kb)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.3.cmp(&b.3))
+            });
+            for (ellipse, _, _, x) in scored
+                .iter()
+                .take(if key_idx == 0 { *ellipse_take } else { *near_take })
+            {
+                if !xs.iter().any(|(_, y)| y == x) && !tried.iter().any(|y| y == x) {
+                    xs.push((*ellipse, x.clone()));
+                }
+            }
+        }
+        xs.sort_by(|a, b| {
+            a.0.partial_cmp(&b.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        for (_, x) in xs {
+            if timed_out(deadline) {
+                synth_stat_add(&SYNTH_STATS.timeouts, 1);
+                synth_timeout_log(from, to, vc, t0.elapsed().as_millis());
+                return (None, None, true);
+            }
+            tried.push(x.clone());
+            let leg1 = match synth_subcall(store, graph, from, &x, vc) {
+                Some(b) => b,
+                None => continue,
+            };
+            if leg1.distance_km.unwrap_or(f64::INFINITY) > dist_cap {
+                continue;
+            }
+            // 1本価格付けでは候補料金が第一区間料金単独より安くなる
+            // 場合があり得る（ターミナルチャージ・逓減が1回分になる
+            // ため）ので、第一区間料金による枝刈りはしない。
+            if timed_out(deadline) {
+                synth_stat_add(&SYNTH_STATS.timeouts, 1);
+                synth_timeout_log(from, to, vc, t0.elapsed().as_millis());
+                return (None, None, true);
+            }
+            let leg2 = match synth_subcall(store, graph, &x, to, vc) {
+                Some(b) => b,
+                None => continue,
+            };
+            let cand = match synth_candidate_body(
+                store, graph, from, to, &x, vc, &leg1, &leg2, dist_cap,
+            ) {
+                Some(c) => c,
+                None => continue,
+            };
+            let better = match &best {
+                None => true,
+                Some(b) => {
+                    fare_key_select(&cand.fares, cand.distance_km.unwrap_or(f64::INFINITY))
+                        < fare_key_select(&b.fares, b.distance_km.unwrap_or(f64::INFINITY))
+                }
+            };
+            if better {
+                best = Some(cand);
+                best_x = Some(x);
+            }
+        }
+        if best.is_some() {
+            break;
+        }
+    }
+    let choice = best_x.map(|x| SynthChoice { x });
+    (best, choice, false)
 }
 
 /// 国道7号合成の適用範囲。base 経路が鶴岡回廊（庄内あさひ・鶴岡・

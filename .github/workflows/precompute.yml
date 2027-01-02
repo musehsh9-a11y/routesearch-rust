@@ -45,6 +45,14 @@ on:
         description: "full時に実行するdest worker id（JSON配列、再実行時は部分指定可）"
         type: string
         default: "[0]"
+      synth_opts:
+        description: "合成救済オプション（例: --synth-gate-file gate_targets.txt --synth-class-common on --synth-stage2-reverse-only on --synth-timeout-ms 60000 --synth-timeout-log out/synth_timeout.log）"
+        type: string
+        default: ""
+      artifact_prefix:
+        description: "artifact名の接頭辞"
+        type: string
+        default: "shards"
 
 jobs:
   sample:
@@ -58,6 +66,7 @@ jobs:
           mkdir -p api-data out
           tar xzf "data/api-data-${{ inputs.data_version }}.tar.gz" -C api-data
           ls api-data | wc -l
+          if [ -f data/gate_targets_fix3.txt.gz ]; then gunzip -c data/gate_targets_fix3.txt.gz > gate_targets.txt; wc -l gate_targets.txt; fi
       - name: Build
         run: |
           nproc; free -g | head -2; rustc --version
@@ -65,16 +74,18 @@ jobs:
       - name: Sample precompute (41 origins, parallel 4)
         env:
           FLAGS_INPUT: ${{ inputs.flags }}
+          SYNTH_OPTS: ${{ inputs.synth_opts }}
         run: |
           echo "flags: ${FLAGS_INPUT:-（既定）}"
+          echo "synth_opts: ${SYNTH_OPTS:-（なし）}"
           time ./target/release/rsfare precompute \
             --data-dir api-data --out-dir out --parallel 4 \
-            --flags "$FLAGS_INPUT" \
+            --flags "$FLAGS_INPUT" $SYNTH_OPTS \
             --origins AKITA-01,CHUO_NAGANO-01,HOKURIKU-04,JB28-05,JOSHINETSU-21,KEN_O-02,MEIKAN-32,SHIN_KUKO-15,STN-044,STN-110,TEN-KANTO03-09,TEN-KANTO04-45,TEN-NIIGATA04-14,TEN-TOHOKU01-39,TOHOKU-42,TOMEI-04,TWN-HIROSHIMA-28,TWN-KYUSHU_KITA-02,TWN-NAGASAKI-13,TWN-SANIN-00,TWN-YAMAGUCHI-05,HSN-031,HSN-098,HSN-168,NGN-061,FKF-002,FKK-025,KENODO-37,YUASA_GOBO-04,HOKURIKU-59,DAINI_SHINMEI-07,HSN-178,SUPP-FREE19-050,SUPP-FREE19-116,SUPP-FREE20-036,KEINAWA-00,SANIN-31,NISHI_KYUSHU-10,BANTAN-13,YAMAGUCHI_UBE-09,YAGIYAMA-01
           ls out | wc -l; du -sh out; cat out/manifest-*.jsonl | wc -l
       - uses: actions/upload-artifact@v4
         with:
-          name: shards-sample-${{ inputs.data_version }}
+          name: ${{ inputs.artifact_prefix }}-sample-${{ inputs.data_version }}
           path: out/
           compression-level: 0
           retention-days: 14
@@ -94,23 +105,26 @@ jobs:
         run: |
           mkdir -p api-data out
           tar xzf "data/api-data-${{ inputs.data_version }}.tar.gz" -C api-data
+          if [ -f data/gate_targets_fix3.txt.gz ]; then gunzip -c data/gate_targets_fix3.txt.gz > gate_targets.txt; wc -l gate_targets.txt; fi
       - name: Build
         run: cargo build --release
       - name: Precompute worker ${{ matrix.worker }} dest ${{ matrix.dest_worker }}
         env:
           FLAGS_INPUT: ${{ inputs.flags }}
+          SYNTH_OPTS: ${{ inputs.synth_opts }}
         run: |
           echo "worker ${{ matrix.worker }} / ${{ inputs.workers_total }} dest ${{ matrix.dest_worker }} / ${{ inputs.dest_workers_total }}"
           echo "flags: ${FLAGS_INPUT:-（既定）}"
+          echo "synth_opts: ${SYNTH_OPTS:-（なし）}"
           time ./target/release/rsfare precompute \
             --data-dir api-data --out-dir out --parallel 4 \
-            --flags "$FLAGS_INPUT" \
+            --flags "$FLAGS_INPUT" $SYNTH_OPTS \
             --worker-id ${{ matrix.worker }} --workers ${{ inputs.workers_total }} \
             --dest-worker-id ${{ matrix.dest_worker }} --dest-workers ${{ inputs.dest_workers_total }}
           ls out | wc -l; du -sh out; cat out/manifest-*.jsonl | wc -l
       - uses: actions/upload-artifact@v4
         with:
-          name: shards-${{ inputs.data_version }}-w${{ matrix.worker }}${{ inputs.dest_workers_total != '1' && format('-d{0}', matrix.dest_worker) || '' }}
+          name: ${{ inputs.artifact_prefix }}-${{ inputs.data_version }}-w${{ matrix.worker }}${{ inputs.dest_workers_total != '1' && format('-d{0}', matrix.dest_worker) || '' }}
           path: out/
           compression-level: 0
           retention-days: 14
